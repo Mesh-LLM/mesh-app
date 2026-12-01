@@ -48,7 +48,6 @@ fn describe(error: &payments::Error) -> String {
     use payments::Error::*;
     match error {
         InvalidInput(m) => (*m).into(),
-        RuntimeChanged => "Mesh restarted; try again".into(),
         Unavailable => "not available in this Mesh".into(),
         Rejected(_, Some(why)) => format!("Mesh refused: {why}"),
         Rejected(code, None) => format!("Mesh refused ({code})"),
@@ -96,7 +95,7 @@ impl Payments {
             .spawn(move || {
                 while let Ok((port, pid, job)) = work.recv() {
                     if reply
-                        .send(run((port, pid), Client::new(port, pid), job))
+                        .send(run((port, pid), Client::new(port), job))
                         .is_err()
                     {
                         break;
@@ -736,10 +735,7 @@ mod tests {
             let Command::Policy { value: Some(p) } = pay_command(on, &limit).unwrap() else {
                 panic!("not a policy command");
             };
-            assert_eq!(
-                (p.mode, p.daily_budget_msat),
-                (s.mode.clone(), s.daily_budget_msat)
-            );
+            assert_eq!((p.mode, p.daily_budget_msat), (s.mode, s.daily_budget_msat));
         }
     }
 

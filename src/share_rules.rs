@@ -1,4 +1,5 @@
-//! When to share compute: optional spare-power and time-of-day conditions that
+//! When to share compute: optional spare-power, time-of-day and busy-machine
+//! conditions that
 //! pause the user's "Share compute" choice without changing it. Separate from
 //! payments; the only effect is whether the engine serves.
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,9 @@ pub const WEATHER_EVERY: Duration = Duration::from_secs(10 * 60);
 pub const STABLE_CHECKS: u32 = 2;
 /// A reading older than this is treated as unknown rather than reused.
 pub const STALE_AFTER: Duration = Duration::from_secs(30 * 60);
+/// After the Mac was last seen under pressure, stay paused this long. Serving
+/// can itself add load, so a short calm right after stopping is not enough.
+pub const YIELD_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub struct Location {
@@ -31,6 +35,8 @@ pub struct ShareRules {
     /// Share only between `hours` (local time).
     pub hours_on: bool,
     pub hours: Hours,
+    /// Pause while this Mac is under memory or thermal pressure.
+    pub yield_busy: bool,
     /// Typed override; `None` means locate by IP address.
     pub location: Option<Location>,
 }
@@ -44,6 +50,7 @@ impl Default for ShareRules {
                 start: 10 * 60,
                 end: 15 * 60,
             },
+            yield_busy: false,
             location: None,
         }
     }
@@ -51,7 +58,7 @@ impl Default for ShareRules {
 
 impl ShareRules {
     pub fn any(&self) -> bool {
-        self.spare_power || self.hours_on
+        self.spare_power || self.hours_on || self.yield_busy
     }
 }
 
@@ -106,6 +113,8 @@ pub struct Readings {
     pub irradiance: Option<f64>,
     /// Local minutes since midnight.
     pub minute: Option<u16>,
+    /// Why the Mac is (or recently was) under pressure.
+    pub pressure: Option<&'static str>,
 }
 
 impl Readings {
@@ -127,6 +136,9 @@ impl Readings {
 pub fn evaluate(rules: &ShareRules, now: Readings) -> Result<(), String> {
     if rules.hours_on && now.minute.is_some_and(|m| !rules.hours.contains(m)) {
         return Err(format!("Paused: outside {}", rules.hours.label()));
+    }
+    if let Some(why) = now.pressure.filter(|_| rules.yield_busy) {
+        return Err(format!("Paused: this Mac is busy ({why})"));
     }
     if rules.spare_power {
         // Preserve the existing offline policy: unknown weather never pauses.
@@ -276,6 +288,8 @@ pub struct Sampler {
     ip: Option<(Instant, Option<Location>)>,
     /// (location, last attempt, last good value and when it was read).
     weather: Option<(Location, Instant, Option<Good>)>,
+    /// Last time the Mac was seen under pressure, and why.
+    busy: Option<(&'static str, Instant)>,
 }
 
 impl Sampler {
@@ -297,7 +311,22 @@ impl Sampler {
         Readings {
             irradiance: at.and_then(|at| self.sunshine(at)),
             minute: Some(local_minute()),
+            pressure: if rules.yield_busy {
+                self.pressure(crate::pressure::now(), Instant::now())
+            } else {
+                None
+            },
         }
+    }
+
+    /// Pressure now, or within [`YIELD_COOLDOWN`] of the last sighting.
+    fn pressure(&mut self, seen: Option<&'static str>, now: Instant) -> Option<&'static str> {
+        if let Some(why) = seen {
+            self.busy = Some((why, now));
+        }
+        self.busy
+            .filter(|(_, at)| now.duration_since(*at) < YIELD_COOLDOWN)
+            .map(|(why, _)| why)
     }
 
     fn sunshine(&mut self, at: Location) -> Option<f64> {
@@ -337,6 +366,7 @@ mod tests {
         Readings {
             irradiance: w,
             minute: Some(minute),
+            pressure: None,
         }
     }
 
@@ -410,6 +440,39 @@ mod tests {
         assert!(!rules.hours.contains(12 * 60));
         assert!(parse_hours("9").is_err() && parse_hours("10-10").is_err());
         assert!(parse_hours("25:00-3:00").is_err());
+    }
+
+    #[test]
+    fn busy_mac_pauses_only_when_asked_and_cools_down() {
+        let mut rules = ShareRules::default();
+        let busy = Readings {
+            pressure: Some("memory pressure"),
+            ..read(None, 0)
+        };
+        assert!(evaluate(&rules, busy).is_ok(), "rule off");
+        rules.yield_busy = true;
+        assert!(rules.any());
+        assert_eq!(
+            evaluate(&rules, busy).unwrap_err(),
+            "Paused: this Mac is busy (memory pressure)"
+        );
+
+        let mut sampler = Sampler::default();
+        let t0 = Instant::now();
+        assert_eq!(sampler.pressure(None, t0), None);
+        assert_eq!(
+            sampler.pressure(Some("running hot"), t0),
+            Some("running hot")
+        );
+        let calm = t0 + YIELD_COOLDOWN - Duration::from_secs(1);
+        assert_eq!(sampler.pressure(None, calm), Some("running hot"));
+        assert_eq!(sampler.pressure(None, t0 + YIELD_COOLDOWN), None);
+    }
+
+    #[test]
+    fn older_settings_without_yield_still_load() {
+        let rules: ShareRules = serde_json::from_str(r#"{"hours_on":true}"#).unwrap();
+        assert!(!rules.yield_busy);
     }
 
     #[test]

@@ -15,7 +15,10 @@ fn fixture(status: u16, body: &str) -> (Client, thread::JoinHandle<serde_json::V
         let mut reader = BufReader::new(&mut socket);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        assert_eq!(line, "POST /api/wallet HTTP/1.1\r\n");
+        assert_eq!(
+            line,
+            "POST /api/plugins/pay-lightning/tools/control HTTP/1.1\r\n"
+        );
         let mut length = 0;
         loop {
             line.clear();
@@ -34,7 +37,7 @@ fn fixture(status: u16, body: &str) -> (Client, thread::JoinHandle<serde_json::V
         write!(socket, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         serde_json::from_slice(&request).unwrap()
     });
-    (Client::new(port, 42), worker)
+    (Client::new(port), worker)
 }
 
 #[test]
@@ -46,7 +49,7 @@ fn exact_money_input_rejects_unsafe_values() {
 }
 
 #[test]
-fn policy_read_pins_runtime_and_preserves_engine_usage() {
+fn policy_read_calls_the_plugin_and_preserves_engine_usage() {
     let (client, worker) = fixture(
         200,
         r#"{"mode":"automatic","daily_budget_msat":10000,"spent_today_msat":2000,"remaining_daily_budget_msat":5000}"#,
@@ -55,7 +58,7 @@ fn policy_read_pins_runtime_and_preserves_engine_usage() {
     assert_eq!(result.remaining_daily_budget_msat, 5000);
     assert_eq!(
         worker.join().unwrap(),
-        serde_json::json!({"command":"policy","value":null,"expected_pid":42})
+        serde_json::json!({"command":"policy","value":null})
     );
 }
 
@@ -74,7 +77,7 @@ fn disabling_price_removes_it_instead_of_sending_zero() {
 
 #[test]
 fn invalid_commands_fail_before_network_access() {
-    let client = Client::new(0, 42);
+    let client = Client::new(0);
     for command in [
         Command::Fund {
             amount_msat: Some(0),
@@ -106,20 +109,30 @@ fn invalid_commands_fail_before_network_access() {
 }
 
 #[test]
-fn runtime_mismatch_and_unavailable_are_distinct() {
-    for (status, expected) in [
-        (409, Error::RuntimeChanged),
-        (404, Error::Unavailable),
+fn unavailable_and_refusals_are_distinct() {
+    for (status, body, expected) in [
+        (
+            404,
+            r#"{"error":"Operation 'control' is not published by plugin 'pay-lightning'"}"#,
+            Error::Unavailable,
+        ),
         (
             400,
+            r#"{"error":"unsupported draft payment ledger"}"#,
             Error::Rejected(400, Some("unsupported draft payment ledger".into())),
         ),
         (
+            502,
+            r#"{"error":{"message":"unsupported draft payment ledger"}}"#,
+            Error::Rejected(502, Some("unsupported draft payment ledger".into())),
+        ),
+        (
             302,
+            r#"{"error":"unsupported draft payment ledger"}"#,
             Error::Rejected(302, Some("unsupported draft payment ledger".into())),
         ),
     ] {
-        let (client, worker) = fixture(status, r#"{"error":"unsupported draft payment ledger"}"#);
+        let (client, worker) = fixture(status, body);
         assert_eq!(
             client.execute::<serde_json::Value>(&Command::Pricing),
             Err(expected)

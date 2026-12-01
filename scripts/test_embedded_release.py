@@ -74,9 +74,10 @@ class ReleaseTests(unittest.TestCase):
     def test_workflow_uses_embedded_producers_and_never_launches_app(self):
         workflow = (Path(__file__).parents[1] / '.github/workflows/release-macos.yml').read_text()
         self.assertIn('python3 scripts/release-inputs.py', workflow)
-        self.assertIn('just release-runtime-build metal', workflow)
+        self.assertIn('scripts/fetch-skippy-runtime.sh', workflow)
         self.assertIn('--embedded --engine-commit', workflow)
-        self.assertIn('native verify-host-dependencies', workflow)
+        self.assertIn('scripts/check-host-imports.sh target/release/mesh-tray', workflow)
+        self.assertNotIn('cargo xtool', workflow)
         self.assertIn('verify-embedded-package.py', workflow)
         self.assertNotIn('inputs.engine', workflow)
         self.assertNotIn('Contents/MacOS/mesh-llm', workflow)

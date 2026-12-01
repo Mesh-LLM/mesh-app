@@ -744,7 +744,7 @@ impl App {
                 output_msat_per_million: p.output_sats * 1000,
                 cache_discount_percent: 0,
             });
-            let r = Client::new(port, pid).execute::<serde_json::Value>(&Command::SetPricing {
+            let r = Client::new(port).execute::<serde_json::Value>(&Command::SetPricing {
                 model: model.clone(),
                 value,
             });

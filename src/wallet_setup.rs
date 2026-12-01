@@ -1,7 +1,8 @@
 //! The wallet is a detail: when someone first chooses to pay or get paid, the
-//! app installs the pinned Lexe wallet plugin for them. Never at launch.
-//! The archive is downloaded from its GitHub release and must match the
-//! SHA-256 pinned here before anything is extracted.
+//! app installs the pinned `pay-lightning` payments plugin and Lexe wallet
+//! plugin for them. Never at launch. Each archive is downloaded from its
+//! GitHub release and must match the SHA-256 pinned here before anything is
+//! extracted.
 use mesh_llm_sdk::plugin_install::install::{install_plugin_archive, PluginInstallOptions};
 use mesh_llm_sdk::plugin_install::store::PluginStore;
 use mesh_llm_sdk::plugin_install::PluginProgressEvent;
@@ -10,6 +11,7 @@ use std::io::Read;
 
 pub const NAME: &str = "lexe-wallet";
 pub const VERSION: &str = "0.1.0";
+const REPO: &str = "Mesh-LLM/lexe-wallet-plugin";
 const MAX_ARCHIVE: u64 = 256 * 1024 * 1024;
 
 /// `(target triple, SHA-256 of lexe-wallet v0.1.0's release archive)`.
@@ -40,32 +42,84 @@ const PINS: &[(&str, &str)] = &[
     ),
 ];
 
-fn pin(triple: &str) -> Option<&'static str> {
-    PINS.iter().find(|(t, _)| *t == triple).map(|(_, s)| *s)
+/// The node is payment-agnostic: payments are the `pay-lightning` plugin,
+/// which reaches the wallet plugin through its `wallet.v1` binding.
+const PAYMENTS: Plugin = Plugin {
+    name: crate::payments::PLUGIN,
+    version: "0.1.2",
+    repo: "Mesh-LLM/ln-payments-plugin",
+    pins: &[
+        (
+            "aarch64-apple-darwin",
+            "8a2fee08a46529a090ab5b00af62ef2fd00b2147efc05cd709eb5ff3b644e10f",
+        ),
+        (
+            "x86_64-pc-windows-msvc",
+            "804b9b4213e8afeb6b2c11ead6e3fac321ca40b009b4ba662fe0e848be7598f7",
+        ),
+        (
+            "aarch64-unknown-linux-gnu",
+            "1eeed1828a7d208c876a262ecd0231e69a8b68fdb4fe7a32d949e1e17c507c18",
+        ),
+        (
+            "x86_64-unknown-linux-gnu",
+            "cefa1f1155e4d9a503f92d031e245168971fb98eed349ae9be8f7dd55560fb65",
+        ),
+    ],
+};
+
+const WALLET: Plugin = Plugin {
+    name: NAME,
+    version: VERSION,
+    repo: REPO,
+    pins: PINS,
+};
+
+struct Plugin {
+    name: &'static str,
+    version: &'static str,
+    repo: &'static str,
+    pins: &'static [(&'static str, &'static str)],
 }
 
-fn archive_name(triple: &str) -> String {
-    let ext = if triple.contains("windows") {
-        "zip"
-    } else {
-        "tar.gz"
-    };
-    format!("{NAME}-v{VERSION}-{triple}.{ext}")
+impl Plugin {
+    fn pin(&self, triple: &str) -> Option<&'static str> {
+        self.pins
+            .iter()
+            .find(|(t, _)| *t == triple)
+            .map(|(_, s)| *s)
+    }
+
+    fn archive_name(&self, triple: &str) -> String {
+        let ext = if triple.contains("windows") {
+            "zip"
+        } else {
+            "tar.gz"
+        };
+        format!("{}-v{}-{triple}.{ext}", self.name, self.version)
+    }
+
+    fn archive_url(&self, triple: &str) -> String {
+        format!(
+            "https://github.com/{}/releases/download/v{}/{}",
+            self.repo,
+            self.version,
+            self.archive_name(triple)
+        )
+    }
+
+    /// Any installed version counts: the operator may have installed one by hand.
+    fn installed(&self, store: &PluginStore) -> bool {
+        store.try_load(self.name).ok().flatten().is_some()
+    }
 }
 
-fn archive_url(triple: &str) -> String {
-    format!(
-        "https://github.com/Mesh-LLM/lexe-wallet/releases/download/v{VERSION}/{}",
-        archive_name(triple)
-    )
-}
-
-/// Any installed version counts: the operator may have installed one by hand.
+/// Both the payments plugin and the wallet it pays through are installed.
 pub fn installed() -> bool {
     PluginInstallOptions::from_env()
         .ok()
-        .and_then(|o| PluginStore::new(o.store_root).try_load(NAME).ok().flatten())
-        .is_some()
+        .map(|o| PluginStore::new(o.store_root))
+        .is_some_and(|store| [PAYMENTS, WALLET].iter().all(|p| p.installed(&store)))
 }
 
 fn verify(bytes: &[u8], expected: &str) -> Result<(), String> {
@@ -83,36 +137,52 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Blocking: download, verify, install into the shared plugin store.
+/// Blocking: download, verify, install whatever is missing into the shared
+/// plugin store.
 pub fn install() -> Result<(), String> {
     let options = PluginInstallOptions::from_env().map_err(|e| format!("{e:#}"))?;
+    let store = PluginStore::new(options.store_root.clone());
+    for plugin in [WALLET, PAYMENTS] {
+        if !plugin.installed(&store) {
+            install_one(&plugin, &options)?;
+        }
+    }
+    Ok(())
+}
+
+fn install_one(plugin: &Plugin, options: &PluginInstallOptions) -> Result<(), String> {
     let triple = options.target.triple().to_string();
-    let expected = pin(&triple).ok_or_else(|| format!("no wallet build for {triple}"))?;
-    let response = ureq::get(&archive_url(&triple))
+    let expected = plugin
+        .pin(&triple)
+        .ok_or_else(|| format!("no {} build for {triple}", plugin.name))?;
+    let response = ureq::get(&plugin.archive_url(&triple))
         .timeout(std::time::Duration::from_secs(300))
         .call()
-        .map_err(|e| format!("could not download the wallet: {e}"))?;
+        .map_err(|e| format!("could not download {}: {e}", plugin.name))?;
     let mut bytes = Vec::new();
     response
         .into_reader()
         .take(MAX_ARCHIVE + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("could not download the wallet: {e}"))?;
+        .map_err(|e| format!("could not download {}: {e}", plugin.name))?;
     if bytes.len() as u64 > MAX_ARCHIVE {
-        return Err("wallet download is too large; nothing installed".into());
+        return Err(format!(
+            "{} download is too large; nothing installed",
+            plugin.name
+        ));
     }
     verify(&bytes, expected)?;
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let path = dir.path().join(archive_name(&triple));
+    let path = dir.path().join(plugin.archive_name(&triple));
     std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
     install_plugin_archive(
-        NAME,
-        VERSION,
+        plugin.name,
+        plugin.version,
         &path,
-        &options,
+        options,
         &mut |_: PluginProgressEvent| {},
     )
-    .map_err(|e| format!("could not install the wallet: {e:#}"))?;
+    .map_err(|e| format!("could not install {}: {e:#}", plugin.name))?;
     Ok(())
 }
 
@@ -190,23 +260,31 @@ mod tests {
 
     #[test]
     fn every_supported_target_is_pinned_to_a_sha256() {
-        for (triple, sha) in PINS {
-            assert_eq!(sha.len(), 64, "{triple}");
-            assert!(sha
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        for plugin in [PAYMENTS, WALLET] {
+            for (triple, sha) in plugin.pins {
+                assert_eq!(sha.len(), 64, "{triple}");
+                assert!(sha
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+            }
+            assert!(plugin.pin("aarch64-apple-darwin").is_some());
+            assert!(plugin.pin("riscv64-unknown-linux-gnu").is_none());
         }
-        assert!(pin("aarch64-apple-darwin").is_some());
-        assert!(pin("riscv64-unknown-linux-gnu").is_none());
     }
 
     #[test]
     fn release_urls_match_the_published_asset_names() {
         assert_eq!(
-            archive_url("aarch64-apple-darwin"),
-            "https://github.com/Mesh-LLM/lexe-wallet/releases/download/v0.1.0/lexe-wallet-v0.1.0-aarch64-apple-darwin.tar.gz"
+            WALLET.archive_url("aarch64-apple-darwin"),
+            "https://github.com/Mesh-LLM/lexe-wallet-plugin/releases/download/v0.1.0/lexe-wallet-v0.1.0-aarch64-apple-darwin.tar.gz"
         );
-        assert!(archive_name("x86_64-pc-windows-msvc").ends_with(".zip"));
+        assert_eq!(
+            PAYMENTS.archive_url("aarch64-apple-darwin"),
+            "https://github.com/Mesh-LLM/ln-payments-plugin/releases/download/v0.1.2/pay-lightning-v0.1.2-aarch64-apple-darwin.tar.gz"
+        );
+        assert!(WALLET
+            .archive_name("x86_64-pc-windows-msvc")
+            .ends_with(".zip"));
     }
 
     #[test]

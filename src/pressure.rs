@@ -1,0 +1,95 @@
+//! Is this Mac under pressure right now? Memory pressure (the same signal
+//! Activity Monitor graphs) and thermal pressure, both read from libSystem
+//! without spawning tools. `None` means calm, or not knowable here.
+
+/// Why the machine looks busy, for the menu's "Paused: …" line.
+pub fn now() -> Option<&'static str> {
+    imp::memory().or_else(imp::thermal)
+}
+
+/// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warn, 4 critical.
+fn memory_reason(level: i32) -> Option<&'static str> {
+    (level >= 2).then_some("memory pressure")
+}
+
+/// `com.apple.system.thermalpressurelevel`: 0 nominal, 1 moderate, 2 heavy,
+/// 3 trapping, 4 sleeping. Moderate is normal under sustained load.
+fn thermal_reason(level: u64) -> Option<&'static str> {
+    (level >= 2).then_some("running hot")
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::ffi::{c_char, c_int};
+
+    extern "C" {
+        fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
+        fn notify_get_state(token: c_int, state: *mut u64) -> u32;
+    }
+
+    pub fn memory() -> Option<&'static str> {
+        let mut level: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        // SAFETY: a NUL-terminated name and an int-sized out buffer.
+        let ok = unsafe {
+            libc::sysctlbyname(
+                c"kern.memorystatus_vm_pressure_level".as_ptr(),
+                (&mut level as *mut libc::c_int).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        } == 0;
+        ok.then_some(level).and_then(super::memory_reason)
+    }
+
+    pub fn thermal() -> Option<&'static str> {
+        static TOKEN: std::sync::OnceLock<Option<c_int>> = std::sync::OnceLock::new();
+        let token = (*TOKEN.get_or_init(|| {
+            let mut token = 0;
+            // SAFETY: a NUL-terminated name and an int out pointer.
+            let status = unsafe {
+                notify_register_check(
+                    c"com.apple.system.thermalpressurelevel".as_ptr(),
+                    &mut token,
+                )
+            };
+            (status == 0).then_some(token)
+        }))?;
+        let mut level = 0u64;
+        // SAFETY: a token from notify_register_check and a u64 out pointer.
+        let ok = unsafe { notify_get_state(token, &mut level) } == 0;
+        ok.then_some(level).and_then(super::thermal_reason)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod imp {
+    pub fn memory() -> Option<&'static str> {
+        None
+    }
+
+    pub fn thermal() -> Option<&'static str> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_real_pressure_counts() {
+        assert_eq!(memory_reason(1), None);
+        assert_eq!(memory_reason(2), Some("memory pressure"));
+        assert_eq!(memory_reason(4), Some("memory pressure"));
+        assert_eq!(thermal_reason(0), None);
+        assert_eq!(thermal_reason(1), None, "moderate is normal under load");
+        assert_eq!(thermal_reason(2), Some("running hot"));
+    }
+
+    #[test]
+    fn reading_this_machine_does_not_crash() {
+        let _ = now();
+    }
+}

@@ -24,9 +24,9 @@ console-build:
     ui=$(rustup run stable cargo metadata --locked --format-version 1 | python3 -c 'import json,sys,pathlib; print(pathlib.Path(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "mesh-llm-ui")).parent)')
     MESH_LLM_BUILD_PROFILE=release "$ui/../../scripts/build-ui.sh" "$ui"
 
-# Local Mesh.app with the Metal runtime built from the pinned engine commit,
-# the same inputs CI's `runtime=source` path uses. Ad-hoc signed, not notarized.
-# Needs: cmake, ninja, lld (brew install cmake ninja lld). First runtime build is slow.
+# Local Mesh.app with the Metal runtime published by the Skippy release the
+# pinned engine commit pins (checksummed by the engine's fetch script).
+# Ad-hoc signed, not notarized. Needs: jq.
 engine_dir := "target/engine-src"
 
 engine-src:
@@ -42,11 +42,11 @@ engine-src:
 runtime-build: engine-src
     #!/usr/bin/env bash
     set -euo pipefail
-    lld_bin="$(brew --prefix lld 2>/dev/null)/bin"
-    export PATH="$lld_bin:$PATH"
     cd {{engine_dir}}
-    export MACOSX_DEPLOYMENT_TARGET="$(cat scripts/lib/macos-deployment-target.txt)"
-    just release-runtime-build metal
+    rm -rf dist/skippy-runtimes
+    scripts/fetch-skippy-runtime.sh dist/skippy-runtimes metal
+    mkdir -p dist/native-runtimes
+    COPYFILE_DISABLE=1 tar --no-xattrs -czf dist/native-runtimes/meshllm-native-runtime-darwin-aarch64-metal.tar.gz -C dist/skippy-runtimes darwin-aarch64-metal
 
 app: build runtime-build
     #!/usr/bin/env bash

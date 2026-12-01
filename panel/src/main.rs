@@ -862,7 +862,15 @@ impl Render for Panel {
             )
             .when(rules.hours_on, |d| {
                 d.child(hours_editor(palette, rules.hours, cx))
-            });
+            })
+            .child(
+                switch(
+                    "yield",
+                    "Pause when this Mac is busy (memory or heat)",
+                    rules.yield_busy,
+                )
+                .on_click(cx.listener(|p, _, _, cx| p.act("share:yield", cx))),
+            );
 
         let choices = model_choices(&st);
         let selected = self.app.model.clone();

@@ -10,15 +10,6 @@ on:
         description: "Publish a prerelease on this repository"
         type: boolean
         default: false
-      runtime:
-        description: "Metal runtime: 'release' downloads a published mesh-llm runtime, 'source' compiles it (~2h)"
-        type: choice
-        options: [release, source]
-        default: release
-      runtime_release:
-        description: "mesh-llm release tag to take the runtime from (runtime=release only)"
-        type: string
-        default: v0.77.0
 
 permissions:
   contents: read
@@ -82,54 +73,24 @@ jobs:
           pnpm --version
 
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-      - name: Download released Metal runtime
-        if: inputs.runtime != 'source'
+      - name: Download the pinned Skippy Metal runtime
         env:
           ENGINE_COMMIT: ${{ steps.meta.outputs.engine_commit }}
-          RUNTIME_RELEASE: ${{ inputs.runtime_release || 'v0.77.0' }}
         run: |
           set -euo pipefail
           brew install just
           cd engine-src
           test "$(git rev-parse HEAD)" = "$ENGINE_COMMIT"
-          git fetch --no-tags origin "refs/tags/$RUNTIME_RELEASE:refs/tags/$RUNTIME_RELEASE"
-          # The runtime is llama.cpp + patch queue only. Refuse a release whose
-          # runtime inputs differ from the pinned engine; use runtime=source then.
-          git diff --exit-code --stat "$RUNTIME_RELEASE" HEAD -- \
-            skippy/llama_cpp skippy/scripts/prepare-llama.sh skippy/scripts/package-native-runtime.sh \
-            scripts/lib/macos-deployment-target.txt
           echo "MACOSX_DEPLOYMENT_TARGET=$(cat scripts/lib/macos-deployment-target.txt)" >> "$GITHUB_ENV"
+          # The runtime is the one the engine pins: its Skippy release's
+          # published Metal package, checked against that release's catalog.
+          scripts/fetch-skippy-runtime.sh "$RUNNER_TEMP/skippy-runtimes" metal
           name=meshllm-native-runtime-darwin-aarch64-metal.tar.gz
-          mkdir -p "$RUNNER_TEMP/runtime" && cd "$RUNNER_TEMP/runtime"
-          gh release download "$RUNTIME_RELEASE" -R Mesh-LLM/mesh-llm -p "$name" -p "$name.sha256"
-          shasum -a 256 -c "$name.sha256"
+          mkdir -p "$RUNNER_TEMP/runtime"
+          COPYFILE_DISABLE=1 tar --no-xattrs -czf "$RUNNER_TEMP/runtime/$name" -C "$RUNNER_TEMP/skippy-runtimes" darwin-aarch64-metal
           {
-            echo "ENGINE_ARCHIVE=$PWD/$name"
-            echo "ENGINE_SHA256=$(shasum -a 256 "$name" | awk '{print $1}')"
-          } >> "$GITHUB_ENV"
-
-      - name: Build matching Metal runtime
-        if: inputs.runtime == 'source'
-        env:
-          ENGINE_COMMIT: ${{ steps.meta.outputs.engine_commit }}
-        run: |
-          set -euo pipefail
-          # Match mesh-llm's setup-macos-lld action and probe before compiling.
-          brew install cmake ninja just sccache lld
-          lld_bin="$(brew --prefix lld)/bin"
-          export PATH="$lld_bin:$PATH"
-          cd engine-src
-          sccache --version
-          scripts/cargo-linker --mesh-probe
-          test "$(git rev-parse HEAD)" = "$ENGINE_COMMIT"
-          deployment_target="$(cat scripts/lib/macos-deployment-target.txt)"
-          echo "MACOSX_DEPLOYMENT_TARGET=$deployment_target" >> "$GITHUB_ENV"
-          just release-runtime-build metal
-          archive="$PWD/dist/native-runtimes/meshllm-native-runtime-darwin-aarch64-metal.tar.gz"
-          test -f "$archive"
-          {
-            echo "ENGINE_ARCHIVE=$archive"
-            echo "ENGINE_SHA256=$(shasum -a 256 "$archive" | awk '{print $1}')"
+            echo "ENGINE_ARCHIVE=$RUNNER_TEMP/runtime/$name"
+            echo "ENGINE_SHA256=$(shasum -a 256 "$RUNNER_TEMP/runtime/$name" | awk '{print $1}')"
           } >> "$GITHUB_ENV"
 
       - name: Build tray
@@ -139,16 +100,11 @@ jobs:
           just verify
           just build
           test -z "$(git diff -- Cargo.toml Cargo.lock)"
-          # The engine's host-dependency policy (Rust xtask since mesh-llm#2376).
-          # The tray hosts the engine, so it must not link GPU backends.
-          (cd engine-src && cargo xtool native verify-host-dependencies \
-            "$GITHUB_WORKSPACE/target/release/mesh-tray" --format macho \
-            --report "$GITHUB_WORKSPACE/host-import-policy.json")
-          # The panel is UI only; GPUI renders with Metal, so record its
-          # imports without the engine-host policy.
-          (cd engine-src && cargo xtool native verify-host-dependencies \
-            "$GITHUB_WORKSPACE/target/release/mesh-panel" --format macho --no-import-policy \
-            --report "$GITHUB_WORKSPACE/panel-import-policy.json")
+          # The engine's host-dependency policy: the tray hosts the engine,
+          # so it must not link GPU backends. (The panel is UI only and
+          # renders with Metal through GPUI, so it is not held to this.)
+          engine-src/scripts/check-host-imports.sh target/release/mesh-tray \
+            --report "$GITHUB_WORKSPACE/host-import-policy.json"
 
       - name: Package Mesh.app
         env:
@@ -239,7 +195,6 @@ jobs:
             "artifacts/${base}.dmg"
           tar -czf "artifacts/${base}.upstream-metadata.tar.gz" -C out upstream-metadata
           cp host-import-policy.json "artifacts/${base}.host-import-policy.json"
-          cp panel-import-policy.json "artifacts/${base}.panel-import-policy.json"
           cp out/SHA256.json "artifacts/${base}.manifest.json"
           cd artifacts
           for f in "${base}.zip" "${base}.dmg"; do
