@@ -290,6 +290,8 @@ pub struct Sampler {
     weather: Option<(Location, Instant, Option<Good>)>,
     /// Last time the Mac was seen under pressure, and why.
     busy: Option<(&'static str, Instant)>,
+    /// The last reading let sharing run, so this Mac is likely serving.
+    sharing: bool,
 }
 
 impl Sampler {
@@ -312,11 +314,16 @@ impl Sampler {
             irradiance: at.and_then(|at| self.sunshine(at)),
             minute: Some(local_minute()),
             pressure: if rules.yield_busy {
-                self.pressure(crate::pressure::now(), Instant::now())
+                self.pressure(crate::pressure::now(self.sharing), Instant::now())
             } else {
                 None
             },
         }
+    }
+
+    /// Record whether the last reading let sharing run.
+    pub fn set_sharing(&mut self, sharing: bool) {
+        self.sharing = sharing;
     }
 
     /// Pressure now, or within [`YIELD_COOLDOWN`] of the last sighting.

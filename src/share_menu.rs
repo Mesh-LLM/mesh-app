@@ -32,10 +32,9 @@ impl ShareControl {
             loop {
                 let now = sampler.sample(&rules);
                 let unknown = now.power_unknown(&rules);
-                if tx
-                    .send((share_rules::evaluate(&rules, now), unknown))
-                    .is_err()
-                {
+                let decided = share_rules::evaluate(&rules, now);
+                sampler.set_sharing(decided.is_ok());
+                if tx.send((decided, unknown)).is_err() {
                     return;
                 }
                 match rules_rx.recv_timeout(CHECK_EVERY) {
