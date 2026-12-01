@@ -2,9 +2,10 @@
 //! Activity Monitor graphs) and thermal pressure, both read from libSystem
 //! without spawning tools. `None` means calm, or not knowable here.
 
-/// Why the machine looks busy, for the menu's "Paused: …" line.
-pub fn now() -> Option<&'static str> {
-    imp::memory().or_else(imp::thermal)
+/// Why the machine looks busy, for the menu's "Paused: …" line. `sharing`:
+/// this Mac is serving now, so heavy heat is likely its own doing.
+pub fn now(sharing: bool) -> Option<&'static str> {
+    imp::memory().or_else(|| imp::thermal(sharing))
 }
 
 /// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warn, 4 critical.
@@ -14,10 +15,13 @@ fn memory_reason(level: i32) -> Option<&'static str> {
 }
 
 /// `com.apple.system.thermalpressurelevel`: 0 nominal, 1 moderate, 2 heavy,
-/// 3 trapping, 4 sleeping. Moderate is normal under sustained load.
+/// 3 trapping, 4 sleeping. Moderate is normal under sustained load. Serving
+/// a model heats the Mac to heavy by itself, so while sharing only trapping
+/// (hard throttling) counts; otherwise the share would pause itself on a loop.
 #[cfg(any(target_os = "macos", test))]
-fn thermal_reason(level: u64) -> Option<&'static str> {
-    (level >= 2).then_some("running hot")
+fn thermal_reason(level: u64, sharing: bool) -> Option<&'static str> {
+    let limit = if sharing { 3 } else { 2 };
+    (level >= limit).then_some("running hot")
 }
 
 #[cfg(target_os = "macos")]
@@ -45,7 +49,7 @@ mod imp {
         ok.then_some(level).and_then(super::memory_reason)
     }
 
-    pub fn thermal() -> Option<&'static str> {
+    pub fn thermal(sharing: bool) -> Option<&'static str> {
         static TOKEN: std::sync::OnceLock<Option<c_int>> = std::sync::OnceLock::new();
         let token = (*TOKEN.get_or_init(|| {
             let mut token = 0;
@@ -61,7 +65,8 @@ mod imp {
         let mut level = 0u64;
         // SAFETY: a token from notify_register_check and a u64 out pointer.
         let ok = unsafe { notify_get_state(token, &mut level) } == 0;
-        ok.then_some(level).and_then(super::thermal_reason)
+        ok.then_some(level)
+            .and_then(|level| super::thermal_reason(level, sharing))
     }
 }
 
@@ -71,7 +76,7 @@ mod imp {
         None
     }
 
-    pub fn thermal() -> Option<&'static str> {
+    pub fn thermal(sharing: bool) -> Option<&'static str> {
         None
     }
 }
@@ -85,13 +90,24 @@ mod tests {
         assert_eq!(memory_reason(1), None);
         assert_eq!(memory_reason(2), Some("memory pressure"));
         assert_eq!(memory_reason(4), Some("memory pressure"));
-        assert_eq!(thermal_reason(0), None);
-        assert_eq!(thermal_reason(1), None, "moderate is normal under load");
-        assert_eq!(thermal_reason(2), Some("running hot"));
+        assert_eq!(thermal_reason(0, false), None);
+        assert_eq!(
+            thermal_reason(1, false),
+            None,
+            "moderate is normal under load"
+        );
+        assert_eq!(thermal_reason(2, false), Some("running hot"));
+    }
+
+    #[test]
+    fn own_serving_heat_does_not_pause_sharing() {
+        assert_eq!(thermal_reason(2, true), None, "heavy is our own load");
+        assert_eq!(thermal_reason(3, true), Some("running hot"));
     }
 
     #[test]
     fn reading_this_machine_does_not_crash() {
-        let _ = now();
+        let _ = now(false);
+        let _ = now(true);
     }
 }
