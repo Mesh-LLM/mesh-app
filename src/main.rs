@@ -23,6 +23,16 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 const POLL: Duration = Duration::from_secs(3);
 
+/// Wait before restarting after the `n`th unexpected exit in a row.
+fn restart_delay(n: u32) -> Duration {
+    match n {
+        0 => POLL,
+        1 => Duration::from_secs(60),
+        2 => Duration::from_secs(5 * 60),
+        _ => Duration::from_secs(15 * 60),
+    }
+}
+
 struct Ui {
     /// What the engine is doing right now, e.g. "Loading Qwen3.8-27B…".
     status: MenuItem,
@@ -45,7 +55,8 @@ struct App {
     started: Option<Instant>,
     stopping: Option<Instant>,
     restart_at: Option<Instant>,
-    restart_used: bool,
+    /// Unexpected exits since the engine last came up; sets the next wait.
+    restarts: u32,
     error: Option<String>,
     /// Log length when the current run was started, so a fatal line from an
     /// earlier run is never quoted as this run's reason.
@@ -140,7 +151,7 @@ impl App {
             started: None,
             stopping: None,
             restart_at: None,
-            restart_used: false,
+            restarts: 0,
             error: None,
             log_mark: 0,
             open_when_ready: None,
@@ -609,6 +620,7 @@ impl App {
             };
             if self.snapshot.running {
                 self.started = None;
+                self.restarts = 0;
                 if let Some(path) = self.open_when_ready.take() {
                     self.open(path);
                 }
@@ -632,10 +644,21 @@ impl App {
                             self.exit = true;
                         }
                     } else {
-                        if !self.restart_used && !self.resetting {
-                            self.restart_used = true;
-                            self.restart_at = Some(Instant::now() + POLL);
-                            self.error = Some("Mesh stopped, restarting…".into());
+                        if !self.resetting {
+                            // Keep trying, slower each time: a start can fail
+                            // on an unanswered keychain prompt or a dropped
+                            // network, and should recover without a relaunch.
+                            let wait = restart_delay(self.restarts);
+                            self.restarts += 1;
+                            self.restart_at = Some(Instant::now() + wait);
+                            self.error = Some(if wait == POLL {
+                                "Mesh stopped, restarting…".into()
+                            } else {
+                                format!(
+                                    "Mesh exited ({code}). Trying again in {} min; Open Chat shows startup details.",
+                                    wait.as_secs() / 60
+                                )
+                            });
                         } else {
                             self.error = Some(format!(
                                 "Mesh exited ({code}). Choose Open Chat to see startup details, then quit and reopen Mesh."
@@ -1080,14 +1103,14 @@ mod transaction_tests {
     }
     #[cfg(unix)]
     #[test]
-    fn unexpected_exit_schedules_only_one_retry_and_quit_cancels_it() {
+    fn unexpected_exits_keep_retrying_slower_and_quit_cancels_it() {
         let root = tempfile::tempdir().unwrap();
         let mut app = app(root.path());
         let (engine, _stop, done) = Engine::fixture();
         app.child = Some(engine);
         done.send(Ok(())).unwrap();
         app.tick();
-        assert!(app.restart_used);
+        assert_eq!(app.restarts, 1);
         assert_eq!(app.error.as_deref(), Some("Mesh stopped, restarting…"));
         assert!(app.restart_at.is_some_and(|at| at > Instant::now()));
         app.quit();
@@ -1099,8 +1122,22 @@ mod transaction_tests {
         app.child = Some(engine);
         done.send(Ok(())).unwrap();
         app.tick();
-        assert!(app.restart_at.is_none());
-        assert!(app.error.as_deref().unwrap().starts_with("Mesh exited"));
+        assert!(app
+            .restart_at
+            .is_some_and(|at| at > Instant::now() + Duration::from_secs(50)));
+        assert!(app
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Trying again in 1 min"));
+    }
+
+    #[test]
+    fn restarts_back_off_and_never_give_up() {
+        assert_eq!(restart_delay(0), POLL);
+        assert_eq!(restart_delay(1), Duration::from_secs(60));
+        assert_eq!(restart_delay(2), Duration::from_secs(300));
+        assert_eq!(restart_delay(9), Duration::from_secs(900));
     }
 
     #[cfg(unix)]
@@ -1111,7 +1148,7 @@ mod transaction_tests {
         // The occupied port makes spawn fail before profile/credential access.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         app.settings.console_port = listener.local_addr().unwrap().port();
-        app.restart_used = true;
+        app.restarts = 1;
         app.restart_at = Some(Instant::now());
         app.tick();
         assert!(app.restart_at.is_none());
@@ -1198,7 +1235,7 @@ mod transaction_tests {
             let root = tempfile::tempdir().unwrap();
             let mut app = app(root.path());
             app.polling = true; // Exercise tick without issuing status requests.
-            app.restart_used = true; // Exhausted retries retain the exit details.
+            app.restarts = 3; // Later retries keep the exit details visible.
             app.child = Some(exited_child());
             app.started = Some(Instant::now() - startup_age);
             app.snapshot.running = true;
@@ -1210,7 +1247,7 @@ mod transaction_tests {
             assert!(!app.snapshot.running);
             let error = app.error.clone().unwrap();
             assert!(error.starts_with("Mesh exited ("));
-            assert!(error.contains("quit and reopen Mesh"));
+            assert!(error.contains("Trying again in 15 min"));
             app.tick();
             assert_eq!(app.error.as_deref(), Some(error.as_str()));
         }
