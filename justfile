@@ -59,13 +59,16 @@ app: build runtime-build
         --version "$version" --archive-sha256 "$(shasum -a 256 "$archive" | awk '{print $1}')" \
         --embedded --engine-commit "$sha" \
         --minimum-system-version "$(cat {{engine_dir}}/scripts/lib/macos-deployment-target.txt)"
-    # Same order as release-macos.yml, with an ad-hoc identity.
+    # Same order as release-macos.yml. Ad-hoc by default; set
+    # MESH_APP_SIGN_IDENTITY to a local codesigning identity so a rebuild keeps
+    # the same signature and the keychain's "Always Allow" survives it.
+    sign="${MESH_APP_SIGN_IDENTITY:--}"
     app=dist/app/Mesh.app
     find "$app/Contents/Resources/engine/native-runtimes" -type f \( -name '*.dylib' -o -perm -u+x \) -print0 \
-        | xargs -0 -n1 codesign --force --sign -
-    codesign --force --sign - "$app/Contents/MacOS/mesh-panel"
+        | xargs -0 -n1 codesign --force --sign "$sign"
+    codesign --force --sign "$sign" "$app/Contents/MacOS/mesh-panel"
     python3 scripts/finalize-app.py dist/app runtime
-    codesign --force --sign - --entitlements scripts/entitlements.plist "$app"
+    codesign --force --sign "$sign" --entitlements scripts/entitlements.plist "$app"
     codesign --verify --strict --deep "$app"
     python3 scripts/finalize-app.py dist/app final
     python3 scripts/verify-embedded-package.py dist/app
