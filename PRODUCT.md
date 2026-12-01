@@ -68,8 +68,8 @@ the expired-token message for a new joiner, still needs human verification.
 
 ## Private automatic model tiers
 
-On Apple Silicon, Qwen3.8-27B requires at least 128 GiB total RAM and
-22 GiB of available-memory budget. Gemma 4 12B is the default on 64-GiB
+On Apple Silicon, Qwen3.6-35B-A3B (sparse, ~3B active per token) requires at
+least 128 GiB total RAM and 26 GiB of available-memory budget. Gemma 4 12B is the default on 64-GiB
 machines; its floor remains 24 GiB with a 12-GiB budget. Qwen3.5-4B is the
 16-GiB tier with a 6-GiB budget. Memory pressure can select a smaller tier.
 Non-accelerated platforms retain the small-model recipe.

@@ -76,7 +76,7 @@ mod imp {
         None
     }
 
-    pub fn thermal(sharing: bool) -> Option<&'static str> {
+    pub fn thermal(_sharing: bool) -> Option<&'static str> {
         None
     }
 }

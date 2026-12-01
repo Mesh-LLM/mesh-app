@@ -23,14 +23,20 @@ pub enum Config {
 /// `hidden` is the belt-and-braces case where a model's embedded template
 /// ignores that, so reasoning at least does not land in the answer. Both keys
 /// are the engine's own documented schema (`docs/USAGE.md`,
-/// `[defaults.request_defaults]`), not a second settings product.
+/// `[defaults.request_defaults]`), not a second settings product. `[gpu]
+/// parallel` caps concurrent lanes for the whole node.
 fn contents() -> String {
     "# Written by Mesh on first run. It is your file now: edit it freely, and\n\
      # Mesh will not rewrite it. `mesh-llm config validate` checks your edits.\n\
      \n\
      [defaults.request_defaults]\n\
      reasoning_enabled = \"off\"\n\
-     reasoning_format = \"hidden\"\n"
+     reasoning_format = \"hidden\"\n\
+     \n\
+     # Two requests at a time instead of the runtime's four: a shared Mac\n\
+     # stays usable and cooler, and the mesh routes the rest elsewhere.\n\
+     [gpu]\n\
+     parallel = 2\n"
         .to_string()
 }
 
@@ -98,6 +104,7 @@ mod tests {
         assert!(written.contains("[defaults.request_defaults]"));
         assert!(written.contains("reasoning_enabled = \"off\""));
         assert!(written.contains("reasoning_format = \"hidden\""));
+        assert!(written.contains("[gpu]\nparallel = 2"));
         assert_eq!(path, profile.join("config.toml"));
 
         // Second launch: reported as existing, byte-identical, not refreshed.
