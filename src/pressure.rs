@@ -8,12 +8,14 @@ pub fn now() -> Option<&'static str> {
 }
 
 /// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warn, 4 critical.
+#[cfg(any(target_os = "macos", test))]
 fn memory_reason(level: i32) -> Option<&'static str> {
     (level >= 2).then_some("memory pressure")
 }
 
 /// `com.apple.system.thermalpressurelevel`: 0 nominal, 1 moderate, 2 heavy,
 /// 3 trapping, 4 sleeping. Moderate is normal under sustained load.
+#[cfg(any(target_os = "macos", test))]
 fn thermal_reason(level: u64) -> Option<&'static str> {
     (level >= 2).then_some("running hot")
 }
