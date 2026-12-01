@@ -288,6 +288,13 @@ impl Payments {
                         });
                         self.spending_error = None;
                     }
+                    // No payments plugin (the free setup): nothing to show and
+                    // nothing to poll until a new runtime (e.g. after install).
+                    Err(payments::Error::Unavailable) => {
+                        self.spending = None;
+                        self.spending_error = None;
+                        self.spending_busy = true;
+                    }
                     Err(e) => {
                         self.spending = None;
                         self.spending_error = Some(format!(
@@ -711,6 +718,26 @@ mod tests {
             spent_today_msat: 250_000,
             remaining_daily_budget_msat: 750_000,
         }
+    }
+
+    #[test]
+    fn no_payments_plugin_stops_spending_polls_for_that_runtime() {
+        // Replies are fed by hand; no tick, so the worker never sends HTTP.
+        let mut p = Payments::new(None);
+        let t = (1, 7);
+        p.spending_target = Some(t);
+        p.spending_busy = true;
+        p.handle(
+            Reply::Spending(t, Err(payments::Error::Unavailable)),
+            Some(t),
+        );
+        assert!(p.spending_busy, "no plugin: no further polls");
+        assert!(p.spending_error.is_none(), "free setup shows no error");
+        p.handle(Reply::Spending(t, Err(payments::Error::Transport)), Some(t));
+        assert!(
+            !p.spending_busy && p.spending_error.is_some(),
+            "real failures keep retrying"
+        );
     }
 
     #[test]
