@@ -48,7 +48,6 @@ fn describe(error: &payments::Error) -> String {
     use payments::Error::*;
     match error {
         InvalidInput(m) => (*m).into(),
-        RuntimeChanged => "Mesh restarted; try again".into(),
         Unavailable => "not available in this Mesh".into(),
         Rejected(_, Some(why)) => format!("Mesh refused: {why}"),
         Rejected(code, None) => format!("Mesh refused ({code})"),
@@ -96,7 +95,7 @@ impl Payments {
             .spawn(move || {
                 while let Ok((port, pid, job)) = work.recv() {
                     if reply
-                        .send(run((port, pid), Client::new(port, pid), job))
+                        .send(run((port, pid), Client::new(port), job))
                         .is_err()
                     {
                         break;
@@ -288,6 +287,13 @@ impl Payments {
                             remaining_msat: p.remaining_daily_budget_msat,
                         });
                         self.spending_error = None;
+                    }
+                    // No payments plugin (the free setup): nothing to show and
+                    // nothing to poll until a new runtime (e.g. after install).
+                    Err(payments::Error::Unavailable) => {
+                        self.spending = None;
+                        self.spending_error = None;
+                        self.spending_busy = true;
                     }
                     Err(e) => {
                         self.spending = None;
@@ -715,6 +721,26 @@ mod tests {
     }
 
     #[test]
+    fn no_payments_plugin_stops_spending_polls_for_that_runtime() {
+        // Replies are fed by hand; no tick, so the worker never sends HTTP.
+        let mut p = Payments::new(None);
+        let t = (1, 7);
+        p.spending_target = Some(t);
+        p.spending_busy = true;
+        p.handle(
+            Reply::Spending(t, Err(payments::Error::Unavailable)),
+            Some(t),
+        );
+        assert!(p.spending_busy, "no plugin: no further polls");
+        assert!(p.spending_error.is_none(), "free setup shows no error");
+        p.handle(Reply::Spending(t, Err(payments::Error::Transport)), Some(t));
+        assert!(
+            !p.spending_busy && p.spending_error.is_some(),
+            "real failures keep retrying"
+        );
+    }
+
+    #[test]
     fn pay_form_prefills_from_mesh() {
         let (on, limit, usage) = pay_form(&status(Mode::Automatic, Some(1_000_000)));
         assert!(on);
@@ -736,10 +762,7 @@ mod tests {
             let Command::Policy { value: Some(p) } = pay_command(on, &limit).unwrap() else {
                 panic!("not a policy command");
             };
-            assert_eq!(
-                (p.mode, p.daily_budget_msat),
-                (s.mode.clone(), s.daily_budget_msat)
-            );
+            assert_eq!((p.mode, p.daily_budget_msat), (s.mode, s.daily_budget_msat));
         }
     }
 

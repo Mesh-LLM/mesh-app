@@ -1,20 +1,112 @@
 //! Local operator contract. Constructing this client performs no wallet calls.
 //! Wallet reads/funding must follow an explicit user setup/action, never polling
 //! on first mount. The engine ledger, not launcher preferences, owns policy.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::time::Duration;
 
 const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
 
-// Request/response types come from the engine crates so the tray cannot drift
-// from the contract the CLI uses. Only the two JSON-object replies that the
-// engine builds inline (policy status, balance) are declared here.
-pub use mesh_llm_sdk::payments::control::ControlCommand as Command;
-pub use mesh_llm_sdk::payments::invoice::Invoice as FundingInvoice;
-pub use mesh_llm_sdk::payments::ledger::{ApprovalMode as Mode, Policy};
-pub use mesh_llm_sdk::payments::pricing::Pricing;
-pub use mesh_llm_sdk::payments::wallet::{PaymentStatus, Transaction};
+// Payments live in the `pay-lightning` plugin; the node reaches it through
+// `POST /api/plugins/pay-lightning/tools/control`. These types mirror its
+// `ControlCommand` contract (Mesh-LLM/ln-payments-plugin
+// `mesh-llm-payments-types`), declared here so the tray does not link the
+// plugin's Lightning stack.
+pub const PLUGIN: &str = "pay-lightning";
+const OPERATION: &str = "control";
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    FreeOnly,
+    Automatic,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Policy {
+    pub mode: Mode,
+    pub daily_budget_msat: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Pricing {
+    pub input_msat_per_million: u64,
+    pub output_msat_per_million: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_discount_percent: u8,
+}
+
+fn is_zero(value: &u8) -> bool {
+    *value == 0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FundingInvoice {
+    pub bolt11: String,
+    pub payment_hash: String,
+    pub payee: String,
+    pub amount_msat: Option<u64>,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PaymentStatus {
+    Pending,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Transaction {
+    pub id: String,
+    pub payment_hash: Option<String>,
+    pub inbound: bool,
+    pub amount_msat: u64,
+    pub fee_msat: u64,
+    pub status: PaymentStatus,
+    #[serde(default)]
+    pub claiming: bool,
+    #[serde(default)]
+    pub status_msg: Option<String>,
+    pub created_at_ms: u64,
+    pub settled_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    Balance,
+    InspectInvoice {
+        invoice: String,
+    },
+    Transactions {
+        limit: usize,
+    },
+    Fund {
+        #[serde(default)]
+        amount_msat: Option<u64>,
+    },
+    Send {
+        invoice: String,
+        amount_msat: Option<u64>,
+        max_fee_msat: u64,
+    },
+    Pending,
+    Blocked,
+    Unblock {
+        peer: String,
+    },
+    Policy {
+        value: Option<Policy>,
+    },
+    Pricing,
+    SetPricing {
+        model: String,
+        value: Option<Pricing>,
+    },
+}
 
 #[derive(Debug, Deserialize)]
 pub struct PolicyStatus {
@@ -127,7 +219,7 @@ pub fn sats_to_msat(input: &str) -> Result<u64, Error> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
     InvalidInput(&'static str),
-    RuntimeChanged,
+    /// `pay-lightning` (or its wallet) is not installed or not running.
     Unavailable,
     /// HTTP status and the engine's `error` text, when it gave one.
     Rejected(u16, Option<String>),
@@ -136,10 +228,10 @@ pub enum Error {
 }
 
 /// Only loopback, no redirects, bounded body, and no automatic write retries.
-/// Call from a worker, never the native event loop. On RuntimeChanged the UI
-/// must discard its snapshot and ask for confirmation again after refresh.
-/// The engine explains refusals as `{"error": "..."}`; keep that text so
-/// the user sees why, not just a status code.
+/// Call from a worker, never the native event loop. The node explains
+/// refusals as `{"error": "..."}`, and a plugin's own refusal as
+/// `{"error": {"message": "..."}}`; keep that text so the user sees why, not
+/// just a status code.
 fn engine_error(response: ureq::Response) -> Option<String> {
     let mut bytes = Vec::new();
     response
@@ -148,22 +240,22 @@ fn engine_error(response: ureq::Response) -> Option<String> {
         .read_to_end(&mut bytes)
         .ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    value["error"]
+    let error = &value["error"];
+    error
         .as_str()
+        .or_else(|| error["message"].as_str())
         .map(|s| s.chars().take(300).collect())
 }
 
 pub struct Client {
     port: u16,
-    expected_pid: u32,
     agent: ureq::Agent,
 }
 
 impl Client {
-    pub fn new(port: u16, expected_pid: u32) -> Self {
+    pub fn new(port: u16) -> Self {
         Self {
             port,
-            expected_pid,
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(10))
                 .redirects(0)
@@ -176,16 +268,17 @@ impl Client {
 
     pub fn execute<T: serde::de::DeserializeOwned>(&self, command: &Command) -> Result<T, Error> {
         validate(command)?;
-        let mut body =
-            serde_json::to_value(command).map_err(|_| Error::InvalidInput("Invalid command"))?;
-        body["expected_pid"] = self.expected_pid.into();
+        let body =
+            serde_json::to_string(command).map_err(|_| Error::InvalidInput("Invalid command"))?;
         let response = self
             .agent
-            .post(&format!("http://127.0.0.1:{}/api/wallet", self.port))
+            .post(&format!(
+                "http://127.0.0.1:{}/api/plugins/{PLUGIN}/tools/{OPERATION}",
+                self.port
+            ))
             .set("Content-Type", "application/json")
-            .send_string(&body.to_string())
+            .send_string(&body)
             .map_err(|error| match error {
-                ureq::Error::Status(409, _) => Error::RuntimeChanged,
                 ureq::Error::Status(404 | 501, _) => Error::Unavailable,
                 ureq::Error::Status(code, response) => {
                     Error::Rejected(code, engine_error(response))

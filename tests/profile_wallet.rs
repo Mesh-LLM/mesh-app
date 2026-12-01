@@ -43,7 +43,7 @@ fn main() {
         .startup_timeout(Duration::from_secs(120));
     let rt = tokio::runtime::Runtime::new().unwrap();
     let handle = rt.block_on(node.start()).expect("engine start");
-    let c = Client::new(console, std::process::id());
+    let c = Client::new(console);
     let policy = c.execute::<PolicyStatus>(&Command::Policy { value: None });
     eprintln!("  policy: {policy:?}");
     let prices = c.execute::<BTreeMap<String, Pricing>>(&Command::Pricing);

@@ -1,6 +1,7 @@
 //! Real engine, real Lexe wallet, throwaway profile. Opt-in; touches no funds.
 //!
-//!   MESH_TRAY_WALLET_E2E=1 cargo test --test isolated_wallet
+//!   MESH_TRAY_WALLET_E2E=1 MESH_TRAY_WALLET_ARCHIVE=… MESH_TRAY_PAYMENTS_ARCHIVE=… \
+//!     cargo test --test isolated_wallet
 //!
 //! Starts the embedded engine client-only (no model) in a temp config dir, so
 //! its payments ledger and wallet live in that dir and are deleted afterwards.
@@ -36,6 +37,12 @@ fn main() {
         .map(std::path::PathBuf::from)
         .expect("set MESH_TRAY_WALLET_ARCHIVE to the verified native lexe-wallet v0.1.0 archive");
     let archive = archive.canonicalize().expect("wallet archive must exist");
+    let payments = std::env::var_os("MESH_TRAY_PAYMENTS_ARCHIVE")
+        .map(std::path::PathBuf::from)
+        .expect("set MESH_TRAY_PAYMENTS_ARCHIVE to the verified pay-lightning v0.1.2 archive");
+    let payments = payments
+        .canonicalize()
+        .expect("payments archive must exist");
     // The engine also writes node state (last-mesh, ownership, logs, plugin
     // sockets) under $HOME/.mesh-llm regardless of config_path. Point HOME at
     // a temp dir before any thread starts; the wallet plugin inherits it.
@@ -52,6 +59,14 @@ fn main() {
         &mut |_| {},
     )
     .expect("install wallet into isolated plugin store");
+    mesh_llm_sdk::plugin_install::install::install_plugin_archive(
+        "pay-lightning",
+        "0.1.2",
+        &payments,
+        &options,
+        &mut |_| {},
+    )
+    .expect("install payments into isolated plugin store");
     round_trip();
     drop(home);
     println!("isolated_wallet: ok");
@@ -93,7 +108,7 @@ fn round_trip() {
     let handle = rt.block_on(node.start()).expect("engine start");
     eprintln!("  engine started ({:?})", t.elapsed());
 
-    let c = Client::new(console, std::process::id());
+    let c = Client::new(console);
     let before: PolicyStatus = step(
         "read policy",
         t,

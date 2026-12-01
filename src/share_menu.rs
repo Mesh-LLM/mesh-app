@@ -1,4 +1,4 @@
-//! Share-when control: spare-power and time-of-day conditions that pause
+//! Share-when control: spare-power, time-of-day and busy-Mac conditions that pause
 //! sharing without changing the user's Share compute choice.
 use mesh_tray::share_rules::{self, Gate, Readings, Sampler, ShareRules};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -66,6 +66,7 @@ impl ShareControl {
         let mut next = current.clone();
         match id {
             "share:spare" => next.spare_power = !next.spare_power,
+            "share:yield" => next.yield_busy = !next.yield_busy,
             // Turning hours on asks for the window (prefilled); off just stops.
             "share:hours" if next.hours_on => next.hours_on = false,
             "share:hours" => {
@@ -122,7 +123,7 @@ impl ShareControl {
 fn ask_hours(current: share_rules::Hours) -> Option<share_rules::Hours> {
     let text = crate::native::prompt_text(
         "Share between",
-        "Local time, for example 10:00-15:00. Overnight works too: 22:00-06:00.",
+        "Local time, for example 10:00-15:00. Overnight works too: 18:00-08:00.",
         "Save",
         &current.label().replace('–', "-"),
     )?;

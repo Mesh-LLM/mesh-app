@@ -1,10 +1,11 @@
-//! Real tray lifecycle and reset against an isolated, ledger-only engine.
+//! Real tray lifecycle and reset against an isolated engine with no plugins.
 //! The engine runs as a child of this binary (`--engine`), exactly as in the app.
-use mesh_tray::{lifecycle, payment_reset};
+//! The node is payment-agnostic: without `pay-lightning` installed, payment
+//! commands must report Unavailable and leave any existing wallet untouched.
+use mesh_tray::lifecycle;
 
-use mesh_tray::payments::{Client, Command, Mode, Policy, PolicyStatus, Pricing};
+use mesh_tray::payments::{Client, Command, Error};
 use mesh_tray::settings::{Connection, Settings};
-use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 fn port() -> u16 {
@@ -75,52 +76,26 @@ fn main() {
             std::process::id(),
             "engine must be a child process"
         );
-        let client = Client::new(settings.console_port, engine.id());
+        let client = Client::new(settings.console_port);
+        let status = format!("http://127.0.0.1:{}/api/status", settings.console_port);
         let deadline = Instant::now() + Duration::from_secs(60);
-        let policy = loop {
-            if let Ok(policy) = client.execute::<PolicyStatus>(&Command::Policy { value: None }) {
-                break policy;
-            }
+        while ureq::get(&status).call().is_err() {
             assert!(
                 Instant::now() < deadline,
-                "payment API unavailable in cycle {cycle}"
+                "console unavailable in cycle {cycle}"
             );
             assert!(engine.try_wait().unwrap().is_none(), "engine exited");
             std::thread::sleep(Duration::from_millis(100));
-        };
-        assert_eq!(policy.mode, Mode::FreeOnly);
-        // No installed wallet provider: policy stays usable, but a wallet read
-        // must fail rather than provision a replacement for the preserved pin.
-        assert!(client
-            .execute::<serde_json::Value>(&Command::Balance)
-            .is_err());
+        }
+        for command in [Command::Policy { value: None }, Command::Balance] {
+            assert_eq!(
+                client.execute::<serde_json::Value>(&command),
+                Err(Error::Unavailable),
+                "no payments plugin is installed"
+            );
+        }
         assert_eq!(std::fs::read(&wallet).unwrap(), wallet_pin);
         assert_eq!(std::fs::read(&seed).unwrap(), seed_fixture);
-        let prices: BTreeMap<String, Pricing> = client.execute(&Command::Pricing).unwrap();
-        assert!(prices.is_empty());
-        assert!(
-            profile.join("payments/payments.sqlite3").is_file(),
-            "wrong payment profile"
-        );
-        let _: serde_json::Value = client
-            .execute(&Command::Policy {
-                value: Some(Policy {
-                    mode: Mode::Automatic,
-                    daily_budget_msat: Some(1000),
-                }),
-            })
-            .unwrap();
-        let _: serde_json::Value = client
-            .execute(&Command::SetPricing {
-                model: "reset-regression".into(),
-                value: Some(Pricing {
-                    input_msat_per_million: 1000,
-                    output_msat_per_million: 1000,
-                    cache_discount_percent: 0,
-                }),
-            })
-            .unwrap();
-        payment_reset::disable(&client).expect("tray reset payments");
         if model.is_some() {
             println!(
                 "embedded_restart: serving cycle {cycle} api={} console={}",
@@ -128,12 +103,6 @@ fn main() {
             );
             std::thread::sleep(Duration::from_secs(20));
         }
-        let held = std::fs::File::open(profile.join("payments/service.lock")).unwrap();
-        assert!(
-            fs2::FileExt::try_lock_exclusive(&held).is_err(),
-            "running engine must hold service.lock (otherwise the release check proves nothing)"
-        );
-        drop(held);
         lifecycle::request_stop(&mut engine).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -154,11 +123,6 @@ fn main() {
             }),
             "normal shutdown left a config snapshot"
         );
-        // The bug class this design removes: a stopped engine still holding
-        // the payments lock, so the next start in the same app cannot open it.
-        let lock = std::fs::File::open(profile.join("payments/service.lock")).unwrap();
-        fs2::FileExt::try_lock_exclusive(&lock).expect("stopped engine still holds service.lock");
-        fs2::FileExt::unlock(&lock).unwrap();
         mesh_tray::private_reset::retire(&profile, &home.path().join(".mesh-app")).unwrap();
         mesh_tray::private_reset::finish(&home.path().join(".mesh-app")).unwrap();
         assert_eq!(std::fs::read(&wallet).unwrap(), wallet_pin);
