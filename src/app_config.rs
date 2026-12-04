@@ -34,10 +34,10 @@ pub struct Rung {
 
 /// Same rungs as the automatic pick, largest first. Suggested prices are
 /// sats per 1M tokens, from hosted prices at $82.3k/BTC (2026-10-19):
-/// OpenRouter Qwen3.8-27B (kept for Qwen3.6 35B-A3B), SiliconFlow Gemma 4 12B, OpenRouter Qwen3.5-9B.
+/// OpenRouter Qwen3.8-27B (kept for Inkling 2 Mini), SiliconFlow Gemma 4 12B, OpenRouter Qwen3.5-9B.
 pub const LADDER: [Rung; 3] = [
     Rung {
-        label: "Qwen3.6 35B-A3B",
+        label: "Inkling 2 Mini",
         model: crate::model_selection::LARGE,
         suggested: Price {
             input_sats: 250,
