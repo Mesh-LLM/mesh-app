@@ -1,0 +1,86 @@
+name: Follow mesh-llm release
+
+# Daily: when Mesh-LLM/mesh-llm publishes a newer release than the commit
+# Mesh.app pins, move the pin to that release's commit, run the same checks
+# as Rust CI, commit the pin to main and start a published macOS release.
+# A pin that fails the checks is not committed; the run fails instead.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: follow-mesh-release
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write # commit the new pin to main
+      actions: write # dispatch release-macos.yml
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+
+      - name: Compare pin with latest mesh-llm release
+        id: latest
+        run: |
+          set -euo pipefail
+          tag="$(gh release view --repo Mesh-LLM/mesh-llm --json tagName -q .tagName)"
+          sha="$(gh api "repos/Mesh-LLM/mesh-llm/commits/$tag" -q .sha)"
+          current="$(python3 scripts/release-inputs.py)"
+          echo "latest $tag ($sha), pinned $current"
+          if [[ "$sha" == "$current" ]] || \
+             gh api "repos/Mesh-LLM/mesh-llm/compare/$sha...$current" -q .status | grep -qx ahead; then
+            echo "Pin is already at or past $tag."
+            echo "bump=false" >> "$GITHUB_OUTPUT"
+          else
+            { echo "bump=true"; echo "tag=$tag"; echo "sha=$sha"; echo "current=$current"; } >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        if: steps.latest.outputs.bump == 'true'
+        with:
+          components: rustfmt, clippy
+
+      - name: Move the pin
+        if: steps.latest.outputs.bump == 'true'
+        env:
+          OLD: ${{ steps.latest.outputs.current }}
+          NEW: ${{ steps.latest.outputs.sha }}
+        run: |
+          set -euo pipefail
+          sed -i '' "s/$OLD/$NEW/g" Cargo.toml
+          cargo update -p mesh-llm-sdk
+          test "$(python3 scripts/release-inputs.py)" = "$NEW"
+
+      - name: Rust CI checks
+        if: steps.latest.outputs.bump == 'true'
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo build --locked
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Commit pin and start release
+        if: steps.latest.outputs.bump == 'true'
+        env:
+          TAG: ${{ steps.latest.outputs.tag }}
+          NEW: ${{ steps.latest.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Run on mesh-llm $TAG (${NEW:0:9})"
+          git push origin HEAD:main
+          # Pushes by GITHUB_TOKEN start no workflows, so dispatch explicitly.
+          gh workflow run release-macos.yml --ref main -f publish=true
