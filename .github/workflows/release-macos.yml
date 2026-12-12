@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "Publish a prerelease on this repository"
+        description: "Publish a release on this repository"
         type: boolean
         default: false
 
@@ -236,13 +236,11 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          prerelease=""
           if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
             tag="build-${APP_VERSION}"
-            prerelease="--prerelease"
           fi
           engine_note="engine: ${{ steps.meta.outputs.engine_commit }}"
-          gh release create "$tag" --target "$GITHUB_SHA" $prerelease \
+          gh release create "$tag" --target "$GITHUB_SHA" --latest \
             --title "Mesh $APP_VERSION (macOS arm64)" \
             --notes "Signed, notarized macOS arm64 build. $engine_note. Download the DMG and drag Mesh into Applications. The .sha256 sidecar verifies the download; engineering metadata is retained in the workflow artifacts." \
             "artifacts/${{ steps.dist.outputs.base }}.dmg" \
