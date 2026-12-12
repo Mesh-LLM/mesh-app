@@ -10,7 +10,7 @@ edition = "2021"
 
 [dependencies]
 # mesh-llm main (wallet providers are installed plugins); immutable source pin.
-mesh-llm-sdk = { git = "https://github.com/Mesh-LLM/mesh-llm", rev = "144de3d011478187c61914d8fb24eceeca27e47d", default-features = false, features = ["serving", "console", "identity", "plugin-install"] }
+mesh-llm-sdk = { git = "https://github.com/Mesh-LLM/mesh-llm", rev = "ad237997506ee31297749f656483ab0c14fd093f", default-features = false, features = ["serving", "console", "identity", "plugin-install"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
 tray-icon = "0.21"
 muda = "0.17"
