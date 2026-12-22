@@ -17,11 +17,6 @@ pub fn pending(launcher: &Path) -> bool {
 }
 
 pub fn validate_default_profile() -> Result<PathBuf, String> {
-    if cfg!(windows) {
-        return Err(
-            "Reset is not available on Windows until engine liveness can be verified.".into(),
-        );
-    }
     let profile = crate::settings::mesh_profile()?;
     let key = mesh_llm_sdk::identity::default_node_key_path().map_err(|e| e.to_string())?;
     if key != profile.join("key") {
@@ -58,23 +53,55 @@ fn check_runtime_locks(root: &Path) -> Result<(), String> {
         if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
             continue;
         }
-        let lock = entry.path().join("lock");
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(lock)
-        {
-            Ok(file) => {
-                fs2::FileExt::try_lock_exclusive(&file).map_err(|_| {
+        match engine_holds(&entry.path().join("lock")) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(
                     "Another Mesh runtime is active. Quit it before resetting this shared profile."
-                        .to_string()
-                })?;
+                        .into(),
+                );
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.to_string()),
         }
     }
     Ok(())
+}
+
+/// Whether a live engine holds this instance file. The system lets go of it
+/// when the engine ends, however it ends.
+#[cfg(not(windows))]
+fn engine_holds(lock: &Path) -> std::io::Result<bool> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(lock)?;
+    Ok(fs2::FileExt::try_lock_exclusive(&file).is_err())
+}
+
+/// On Windows the engine takes no lock, but keeps the file open for as long as
+/// it runs. Asking for the file alone is refused while anyone has it open. A
+/// virus scan opens files too, only briefly, so a refusal is asked again.
+#[cfg(windows)]
+fn engine_holds(lock: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARING_VIOLATION: i32 = 32;
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(lock)
+        {
+            Ok(_) => return Ok(false),
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
 }
 
 pub fn retire(profile: &Path, launcher: &Path) -> Result<(), String> {
@@ -215,6 +242,19 @@ mod tests {
         std::fs::create_dir(&instance).unwrap();
         let file = std::fs::File::create(instance.join("lock")).unwrap();
         fs2::FileExt::lock_exclusive(&file).unwrap();
+        assert!(check_runtime_locks(root.path()).is_err());
+        drop(file);
+        assert!(check_runtime_locks(root.path()).is_ok());
+    }
+
+    /// The engine opens its file on Windows without locking it.
+    #[cfg(windows)]
+    #[test]
+    fn an_open_runtime_file_blocks_reset_without_a_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let instance = root.path().join("123");
+        std::fs::create_dir(&instance).unwrap();
+        let file = std::fs::File::create(instance.join("lock")).unwrap();
         assert!(check_runtime_locks(root.path()).is_err());
         drop(file);
         assert!(check_runtime_locks(root.path()).is_ok());

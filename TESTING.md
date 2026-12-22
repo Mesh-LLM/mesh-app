@@ -70,6 +70,8 @@ start/reset/stop cycles in one process against a fresh profile, verifies the
 profile payment database, free-only policy and empty pricing, preserves a
 synthetic wallet-ID and seed-file fixtures byte-for-byte, and checks config-copy cleanup. It
 does not provision a wallet, access Keychain, or establish a real balance.
+On Windows it is skipped outside CI, because the engine would use the account's
+own `~/.mesh-llm`; `MESH_TRAY_RESTART_REAL_PROFILE=1` runs it there anyway.
 
 For manual remote inference evidence, `MESH_TRAY_RESTART_MODEL` selects an
 already-cached local model and pauses each cycle for 20 seconds after reset.
