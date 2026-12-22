@@ -16,6 +16,9 @@ pub struct Price {
 pub struct AppConfig {
     /// Ladder model to share; `None` = automatic hardware pick.
     pub model: Option<String>,
+    /// Programs that never pause sharing, such as `["photoshop.exe"]`, for
+    /// what the app takes for a game and is not. `mesh.log` names them.
+    pub not_games: Vec<String>,
     /// Price per model, sats per 1M tokens. Absent = ladder suggestion;
     /// 0/0 = free.
     pub prices: BTreeMap<String, Price>,
@@ -82,33 +85,51 @@ fn read_patiently(file: &Path) -> std::io::Result<String> {
     }
 }
 
+/// The next change writes this file: keep what was in it. One that may not be
+/// read can still be moved.
+fn keep_unreadable(root: &Path, why: &str) {
+    let file = path(root);
+    let kept = file.with_extension("toml.bad");
+    let result = std::fs::copy(&file, &kept)
+        .map(|_| ())
+        .or_else(|_| std::fs::rename(&file, &kept));
+    eprintln!(
+        "{} is unreadable ({why}), kept as {}: {result:?}",
+        file.display(),
+        kept.display()
+    );
+}
+
 impl AppConfig {
     pub fn load(root: &Path) -> Self {
-        let file = path(root);
-        let text = match read_patiently(&file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+        match Self::read(root) {
+            Ok(config) => config.unwrap_or_default(),
+            Err(e) => {
+                keep_unreadable(root, &e);
+                Self::default()
+            }
+        }
+    }
+
+    /// `None` without a file.
+    pub fn read(root: &Path) -> Result<Option<Self>, String> {
+        match read_patiently(&path(root)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             // Also text in another encoding, which some Windows editors write.
-            read => read.map_err(|e| e.to_string()),
-        };
-        let config = text.and_then(|text| toml::from_str(&text).map_err(|e| e.to_string()));
-        config.unwrap_or_else(|e| {
-            // The next change writes this file: keep what was in it. One that
-            // may not be read can still be moved.
-            let kept = file.with_extension("toml.bad");
-            let result = std::fs::copy(&file, &kept)
-                .map(|_| ())
-                .or_else(|_| std::fs::rename(&file, &kept));
-            eprintln!(
-                "{} is unreadable ({e}), kept as {}: {result:?}",
-                file.display(),
-                kept.display()
-            );
-            Self::default()
-        })
+            Err(e) => Err(e.to_string()),
+            Ok(text) => toml::from_str(&text).map(Some).map_err(|e| e.to_string()),
+        }
     }
 
     pub fn save(&self, root: &Path) -> Result<(), String> {
-        let text = toml::to_string(self).map_err(|e| e.to_string())?;
+        let mut config = self.clone();
+        // This list is written by hand, maybe since the app read it.
+        match Self::read(root) {
+            Ok(Some(theirs)) => config.not_games = theirs.not_games,
+            Ok(None) => {}
+            Err(e) => keep_unreadable(root, &e),
+        }
+        let text = toml::to_string(&config).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
         let tmp = path(root).with_extension("toml.tmp");
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
@@ -194,6 +215,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut c = AppConfig {
             model: Some("not-on-ladder".into()),
+            not_games: vec!["photoshop.exe".into()],
             ..Default::default()
         };
         c.prices.insert(
@@ -206,6 +228,12 @@ mod tests {
         c.save(dir.path()).unwrap();
         let back = AppConfig::load(dir.path());
         assert_eq!(back, c);
+        // Added by hand while the app runs, which then saves a change.
+        let mut theirs = c.clone();
+        theirs.not_games.push("sharex.exe".into());
+        std::fs::write(path(dir.path()), toml::to_string(&theirs).unwrap()).unwrap();
+        c.save(dir.path()).unwrap();
+        assert_eq!(AppConfig::load(dir.path()), theirs);
         assert_eq!(back.chosen_model(None), None);
         let rung = LADDER[0].model;
         assert_eq!(back.price_for(rung), Some(LADDER[0].suggested));

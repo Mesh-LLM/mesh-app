@@ -3,6 +3,9 @@
 // Pinned OpenClaw recipes: d08c80a126097113d1b412d67aaa173aa889b4b8,
 // extensions/llama-cpp/src/model-catalog.ts. Budgets include 64K context/runtime.
 const GIB: u64 = 1024 * 1024 * 1024;
+/// Below this much memory a machine uses the mesh without sharing a model,
+/// whatever its graphics card.
+const SMALLEST_HOST: u64 = 16 * GIB;
 pub const SMALL: &str = "unsloth/Qwen3.5-4B-GGUF@e87f176479d0855a907a41277aca2f8ee7a09523:Q4_K_M";
 pub const GEMMA: &str =
     "unsloth/gemma-4-12b-it-GGUF@fc034cfff751157913579611efad8462ac1be606:Q4_K_M";
@@ -17,12 +20,16 @@ pub const LARGE: &str =
 pub fn local_model(limit: Option<u16>) -> Result<Option<String>, String> {
     let total = memory_bytes()?;
     // Small hosts participate without automatically loading a local model.
-    if total < 16 * GIB {
+    if total < SMALLEST_HOST {
         return Ok(None);
+    }
+    if let Some(model) = on_card(card().min(limit_bytes(limit))) {
+        return Ok(Some(model.to_string()));
     }
     let available = crate::model_hardware::available_memory()?.min(limit_bytes(limit));
     // Only Apple Silicon is positively identified here as unified GPU memory.
-    // Other platforms stay on CPU recipes until a usable GPU budget is probed.
+    // Without a card that holds a bigger recipe, other platforms stay on the
+    // one that also runs from the processor.
     let accelerated = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     choose(total, available, accelerated).map(|model| model.map(str::to_string))
 }
@@ -37,9 +44,12 @@ pub fn engine_gb(limit: u16) -> f64 {
 }
 
 /// Limits worth offering here: enough for the smallest recipe, and less than
-/// this machine has.
+/// the memory models run in, the card's own when it holds a recipe.
 pub fn memory_choices() -> Vec<u16> {
-    choices_below(memory_bytes().unwrap_or(0))
+    choices_below(match on_card(card()) {
+        Some(_) => crate::graphics::total(),
+        None => memory_bytes().unwrap_or(0),
+    })
 }
 
 fn choices_below(total: u64) -> Vec<u16> {
@@ -56,14 +66,25 @@ pub fn fits(model: &str, limit: Option<u16>) -> bool {
         return false;
     };
     let accelerated = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-    RUNGS
+    has_room(model, total, card(), limit_bytes(limit), accelerated)
+}
+
+fn has_room(model: &str, total: u64, card: u64, limit: u64, accelerated: bool) -> bool {
+    if total < SMALLEST_HOST {
+        return false;
+    }
+    let on_card = CARD_RUNGS
         .iter()
-        .find(|(m, ..)| *m == model)
-        .is_some_and(|(_, floor, required, gpu)| {
-            total >= floor * GIB
-                && (total / 4 * 3).min(limit_bytes(limit)) >= required * GIB
-                && (!gpu || accelerated)
-        })
+        .any(|(m, required)| *m == model && card.min(limit) >= required * GIB);
+    on_card
+        || RUNGS
+            .iter()
+            .find(|(m, ..)| *m == model)
+            .is_some_and(|(_, floor, required, gpu)| {
+                total >= floor * GIB
+                    && (total / 4 * 3).min(limit) >= required * GIB
+                    && (!gpu || accelerated)
+            })
 }
 
 const RUNGS: [(&str, u64, u64, bool); 3] = [
@@ -72,8 +93,42 @@ const RUNGS: [(&str, u64, u64, bool); 3] = [
     (SMALL, 16, 6, false),
 ];
 
+/// Memory of its own a graphics card needs for each recipe: the weights, the
+/// engine's tenth on top, and room for context. The largest keeps the budget it
+/// has on a Mac, which is more than that. The engine keeps to the card, so the
+/// PC's memory does not stretch these.
+const CARD_RUNGS: [(&str, u64); 3] = [(LARGE, 26), (GEMMA, 10), (SMALL, 5)];
+
+/// What models can have of this machine's own graphics card, if it has one.
+fn card() -> u64 {
+    crate::graphics::for_models(crate::graphics::total())
+}
+
+/// The card the engine works on, when there is no doubt: the only one of this
+/// PC that can hold a model.
+#[cfg(windows)]
+pub fn serving_card() -> Option<u64> {
+    only_card(&crate::graphics::cards())
+}
+
+#[cfg(any(windows, test))]
+fn only_card(cards: &[(u64, u64)]) -> Option<u64> {
+    let mut able = cards
+        .iter()
+        .filter(|(_, total)| on_card(crate::graphics::for_models(*total)).is_some());
+    let (id, _) = able.next()?;
+    able.next().is_none().then_some(*id)
+}
+
+fn on_card(memory: u64) -> Option<&'static str> {
+    CARD_RUNGS
+        .into_iter()
+        .find(|(_, required)| memory >= required * GIB)
+        .map(|(model, _)| model)
+}
+
 fn choose(total: u64, available: u64, accelerated: bool) -> Result<Option<&'static str>, String> {
-    if total < 16 * GIB {
+    if total < SMALLEST_HOST {
         return Ok(None);
     }
     let budget = available.min(total.saturating_sub((2 * GIB).max(total / 4)));
@@ -106,6 +161,13 @@ fn memory_bytes() -> Result<u64, String> {
     Ok(bytes)
 }
 
+/// Memory fitted in the machine. The kernel reports it less what the firmware
+/// and built-in graphics keep, which puts a 16 GB PC just under 16.
+#[cfg(any(target_os = "linux", test))]
+fn fitted(reported: u64) -> u64 {
+    reported.div_ceil(2 * GIB) * 2 * GIB
+}
+
 #[cfg(target_os = "linux")]
 fn memory_bytes() -> Result<u64, String> {
     let info = std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
@@ -114,12 +176,22 @@ fn memory_bytes() -> Result<u64, String> {
         .and_then(|line| line.split_whitespace().next())
         .and_then(|value| value.parse::<u64>().ok())
         .and_then(|kib| kib.checked_mul(1024))
+        .map(fitted)
         .ok_or_else(|| "Cannot read local memory for private model selection".into())
 }
 
 #[cfg(target_os = "windows")]
 fn memory_bytes() -> Result<u64, String> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::SystemInformation::{
+        GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    };
+    // The memory fitted in the PC. What Windows can use is a little less, since
+    // built-in graphics keep some, which puts a 16 GB PC just under 16.
+    let mut kib = 0u64;
+    // SAFETY: the pointer refers to a live, writable u64.
+    if unsafe { GetPhysicallyInstalledSystemMemory(&mut kib) } != 0 && kib > 0 {
+        return Ok(kib * 1024);
+    }
     // SAFETY: MEMORYSTATUSEX is a plain-old-data struct with no invalid bit
     // patterns, so a zeroed value is valid; dwLength must be the struct size
     // before the call, which the next line sets.
@@ -156,6 +228,63 @@ mod tests {
         for limit in choices_below(512 * GIB) {
             assert!(pick(Some(limit)).is_some(), "{limit} GB serves nothing");
         }
+    }
+
+    #[test]
+    fn a_card_does_not_make_a_small_pc_a_host() {
+        let room = |model, total: u64, card: u64| {
+            has_room(model, total * GIB, card * GIB, limit_bytes(None), false)
+        };
+        // The automatic pick leaves this PC out too, so offering it a model
+        // would have the panel wait for one that never loads.
+        assert!(!room(SMALL, 12, 8));
+        assert!(room(SMALL, 16, 8) && !room(GEMMA, 16, 8));
+        assert!(room(GEMMA, 16, 12));
+        assert!(!has_room(GEMMA, 16 * GIB, 12 * GIB, 8 * GIB, false));
+    }
+
+    #[test]
+    fn the_card_the_engine_works_on_is_named_only_without_a_doubt() {
+        let (graphics, card, other) = ((1, GIB / 2), (2, 12 * GIB), (3, 8 * GIB));
+        assert_eq!(only_card(&[graphics, card]), Some(2));
+        assert_eq!(only_card(&[graphics, card, other]), None);
+        assert_eq!(only_card(&[graphics]), None);
+    }
+
+    #[test]
+    fn a_card_is_judged_on_its_own_memory() {
+        for (sold, expected) in [
+            (4, None),
+            (6, Some(SMALL)),
+            (8, Some(SMALL)),
+            (10, Some(SMALL)),
+            (12, Some(GEMMA)),
+            (16, Some(GEMMA)),
+            (24, Some(GEMMA)),
+            (32, Some(LARGE)),
+        ] {
+            // Windows reports up to a few hundred MB less than what is sold.
+            for total in [sold * GIB, sold * GIB - GIB / 4] {
+                let left = crate::graphics::for_models(total);
+                assert_eq!(on_card(left), expected, "a {sold} GB card");
+            }
+        }
+        assert_eq!(on_card(0), None);
+        // Every limit offered beside a card still serves something.
+        for limit in choices_below(48 * GIB) {
+            assert!(on_card(limit_bytes(Some(limit))).is_some());
+        }
+    }
+
+    #[test]
+    fn a_16_gb_pc_counts_as_16() {
+        let gib = |size: f64| (size * GIB as f64) as u64;
+        assert_eq!(fitted(gib(15.3)), 16 * GIB);
+        assert_eq!(fitted(gib(31.1)), 32 * GIB);
+        assert_eq!(fitted(16 * GIB), 16 * GIB);
+        // A machine sold with less stays below the floor.
+        assert_eq!(fitted(gib(11.6)), 12 * GIB);
+        assert_eq!(fitted(gib(7.7)), 8 * GIB);
     }
 
     #[test]
