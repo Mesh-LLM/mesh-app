@@ -172,6 +172,16 @@ waits for the previous engine child to exit, so two engines never share the
 profile. Because the engine is a separate process, an engine
 abort does not take the tray down with it.
 
+## Another engine on this computer
+
+A node started from the command line, or as a service, uses the same profile and
+other ports. An engine that shares loads the profile's node key, so two would be
+one node to the Mesh. Before sharing, the tray asks each live engine for its
+node id and refuses to start next to one that has ours. It looks again every 15
+seconds, as it does for a port in use, so sharing resumes soon after the other
+has stopped. With sharing off the engine is a client with a throwaway key, and
+runs beside any other.
+
 ## Installed wallet providers
 
 The pinned engine includes payment policy/ledger support, but no built-in Lexe

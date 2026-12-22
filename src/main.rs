@@ -57,6 +57,26 @@ impl PriceRefusals {
     }
 }
 
+/// Before looking again whether what kept the engine from starting is gone.
+const IN_THE_WAY: Duration = Duration::from_secs(15);
+
+/// How often to look for another engine while ours shares.
+const OTHER_ENGINE_LOOK: Duration = Duration::from_secs(60);
+
+const PORT_TAKEN: &str = "is already in use. Existing service left unchanged.";
+
+/// What to do about `error`, when it is not this app that failed: something
+/// else on this computer is in the way, and it only has to leave.
+fn way_out(error: &str) -> Option<&'static str> {
+    if error.contains(mesh_tray::other_engine::REFUSED) {
+        Some("Nothing is wrong with the app. Mesh starts by itself once the other one has stopped.")
+    } else if error.contains(PORT_TAKEN) {
+        Some("Nothing is wrong with the app. Close the program that uses this port, or choose another port in Settings, under Advanced. Mesh starts by itself once the port is free.")
+    } else {
+        None
+    }
+}
+
 /// Wait before restarting after the `n`th failed start or unexpected exit in a
 /// row.
 fn restart_delay(n: u32) -> Duration {
@@ -163,6 +183,11 @@ struct App {
     share: share_menu::ShareControl,
     /// Whether the running engine was started serving.
     spawned_share: bool,
+    /// The running engine shares as this computer's node.
+    serves: bool,
+    /// Looks whether another engine shares as the same node, now and then.
+    other_engine: Option<std::thread::JoinHandle<bool>>,
+    next_look: Instant,
     /// Model the running engine was started with.
     spawned_model: Option<String>,
     /// The running engine serves the models its own config declares.
@@ -246,6 +271,9 @@ impl App {
         Self {
             share,
             spawned_share: false,
+            serves: false,
+            other_engine: None,
+            next_look: Instant::now(),
             spawned_model: None,
             app: mesh_tray::app_config::AppConfig::load(&root),
             applied_price: None,
@@ -349,7 +377,13 @@ impl App {
             // Often passing: after a crash, the last engine holds its ports
             // until it has stopped.
             Err(e) => {
-                let wait = self.retry_later();
+                let wait = if way_out(&e).is_some() {
+                    // Not a failure to space out: it costs nothing to look.
+                    self.restart_at = Some(Instant::now() + IN_THE_WAY);
+                    IN_THE_WAY
+                } else {
+                    self.retry_later()
+                };
                 self.error = Some(retried(&e, wait));
             }
         }
@@ -366,9 +400,7 @@ impl App {
     fn spawn(&mut self) -> Result<Engine, String> {
         for port in [self.settings.console_port, self.settings.api_port] {
             if mesh_tray::advanced::port_taken(port) {
-                return Err(format!(
-                    "Port {port} is already in use. Existing service left unchanged."
-                ));
+                return Err(format!("Port {port} {PORT_TAKEN}"));
             }
         }
         std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
@@ -391,6 +423,30 @@ impl App {
         ) {
             identity::establish(&profile)?;
         }
+        // Their `[[models]]` wins: a `--model` flag would beat the file, so when
+        // the file names models the tray passes none and stays out of the way.
+        let configured_models = mesh_tray::runtime_config::config_declares_models(&profile);
+        let model = if !self.effective_share() || configured_models {
+            None
+        } else if let Some(chosen) = self.app.chosen_model(self.settings.memory_limit_gb) {
+            Some(chosen.to_string())
+        } else {
+            mesh_tray::model_selection::local_model(self.settings.memory_limit_gb)?
+        };
+        self.spawned_model = model.clone();
+        self.config_models = configured_models;
+        // A private automatic no-fit must be client-only, not an empty serve
+        // list that can fall back to engine model selection. Explicit config wins.
+        let serve = self.effective_share()
+            && (configured_models
+                || model.is_some()
+                || matches!(self.settings.connection, settings::Connection::Automatic));
+        // Asked every 15 seconds for as long as the other engine runs, so before
+        // anything goes to mesh.log.
+        if serve && mesh_tray::other_engine::shares_our_node(None) {
+            return Err(mesh_tray::other_engine::REFUSED.into());
+        }
+        self.serves = serve;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -419,37 +475,19 @@ impl App {
             }
             .map_err(|e| e.to_string())?;
         }
-        // Their `[[models]]` wins: a `--model` flag would beat the file, so when
-        // the file names models the tray passes none and stays out of the way.
-        let configured_models = mesh_tray::runtime_config::config_declares_models(&profile);
-        let model = if !self.effective_share() {
-            None
-        } else if configured_models {
+        if self.effective_share() {
             use std::io::Write;
-            writeln!(
-                &log,
-                "Tray model: none, {} declares its own models",
-                profile.join("config.toml").display()
-            )
+            match model.as_deref() {
+                Some(model) => writeln!(&log, "Tray selected model: {model}"),
+                None if configured_models => writeln!(
+                    &log,
+                    "Tray model: none, {} declares its own models",
+                    profile.join("config.toml").display()
+                ),
+                None => Ok(()),
+            }
             .map_err(|e| e.to_string())?;
-            None
-        } else if let Some(chosen) = self.app.chosen_model(self.settings.memory_limit_gb) {
-            Some(chosen.to_string())
-        } else {
-            mesh_tray::model_selection::local_model(self.settings.memory_limit_gb)?
-        };
-        self.spawned_model = model.clone();
-        self.config_models = configured_models;
-        if let Some(model) = model.as_deref() {
-            use std::io::Write;
-            writeln!(&log, "Tray selected model: {model}").map_err(|e| e.to_string())?;
         }
-        // A private automatic no-fit must be client-only, not an empty serve
-        // list that can fall back to engine model selection. Explicit config wins.
-        let serve = self.effective_share()
-            && (configured_models
-                || model.is_some()
-                || matches!(self.settings.connection, settings::Connection::Automatic));
         let download_progress = mesh_tray::engine_runtime::progress_file(&self.root);
         // Left over if the last engine was stopped halfway through.
         let _ = std::fs::remove_file(&download_progress);
@@ -481,8 +519,9 @@ impl App {
                 },
                 None => String::new(),
             };
+            let advice = way_out(message).unwrap_or("Quit and reopen Mesh after fixing the installation. Reset tray settings restores launcher defaults, not the engine installation.");
             let body = format!(
-                "Mesh needs attention\n\n{message}\n\n{reason}Quit and reopen Mesh after fixing the installation. Reset tray settings restores launcher defaults, not the engine installation.\nRuntime log: {}\n",
+                "Mesh needs attention\n\n{message}\n\n{reason}{advice}\nRuntime log: {}\n",
                 log.display()
             );
             if std::fs::write(&details, body).is_ok() {
@@ -863,6 +902,7 @@ impl App {
         let menu_open = native::menu_open();
         self.share.tick();
         self.follow_share_rules();
+        self.give_way();
         if !menu_open {
             let text = self.status_line();
             if let Some(ui) = self
@@ -1002,6 +1042,28 @@ impl App {
             && chosen != self.spawned_model.as_deref();
         if idle && (self.effective_share() != self.spawned_share || model_changed) {
             self.queue_settings(self.settings.clone());
+        }
+    }
+
+    /// Another engine can start as the same node while ours runs, or both can at
+    /// sign-in, before either could see the other. Ours leaves: `start` then
+    /// waits until the other one has stopped.
+    fn give_way(&mut self) {
+        if let Some(look) = self.other_engine.take_if(|look| look.is_finished()) {
+            if look.join().unwrap_or(false) && self.serves && self.child.is_some() {
+                eprintln!("Another engine shares as this node, ours stops");
+                self.queue_settings(self.settings.clone());
+            }
+        } else if self.other_engine.is_none()
+            && self.serves
+            && self.snapshot.running
+            && self.next_look <= Instant::now()
+        {
+            self.next_look = Instant::now() + OTHER_ENGINE_LOOK;
+            let ours = self.settings.console_port;
+            self.other_engine = Some(std::thread::spawn(move || {
+                mesh_tray::other_engine::shares_our_node(Some(ours))
+            }));
         }
     }
 
@@ -1406,6 +1468,17 @@ mod transaction_tests {
     }
 
     #[test]
+    fn only_what_is_in_the_way_is_looked_at_again_soon_and_has_its_own_advice() {
+        let refused = retried(mesh_tray::other_engine::REFUSED, IN_THE_WAY);
+        assert!(refused.ends_with("here. Trying again in a few seconds."));
+        assert!(way_out(&refused).unwrap().contains("the other one"));
+        let taken = retried(&format!("Port 3232 {PORT_TAKEN}"), IN_THE_WAY);
+        assert!(way_out(&taken).unwrap().contains("another port"));
+        assert_eq!(way_out("Mesh exited (exit code: 1)."), None);
+        assert_eq!(way_out(mesh_tray::engine_runtime::FAILED), None);
+    }
+
+    #[test]
     fn an_interrupted_reset_waits_for_a_click_instead_of_trying_again() {
         let root = tempfile::tempdir().unwrap();
         let mut app = app(root.path());
@@ -1440,11 +1513,10 @@ mod transaction_tests {
         app.tick();
         assert!(app.child.is_none());
         assert!(app.error.as_deref().unwrap().contains("already in use"));
-        // The port may be free by then.
-        assert_eq!(app.restarts, 2);
-        assert!(app
-            .restart_at
-            .is_some_and(|at| at > Instant::now() + Duration::from_secs(50)));
+        // The port may be free soon, and nothing failed.
+        assert_eq!(app.restarts, 1);
+        let wait = app.restart_at.unwrap() - Instant::now();
+        assert!(wait > POLL && wait <= IN_THE_WAY);
         app.tick();
         assert!(app.child.is_none());
     }
@@ -1702,6 +1774,32 @@ mod transaction_tests {
         assert!(!app.quitting(), "it starts again without sharing");
         app.quit();
         assert!(app.quitting());
+    }
+
+    #[test]
+    fn our_engine_leaves_when_another_shares_as_the_same_node() {
+        let look = |found: bool| {
+            let look = std::thread::spawn(move || found);
+            while !look.is_finished() {
+                std::thread::yield_now();
+            }
+            Some(look)
+        };
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        let (engine, mut stop, _done) = Engine::fixture();
+        app.child = Some(engine);
+        for (found, serves) in [(false, true), (true, false)] {
+            app.serves = serves;
+            app.other_engine = look(found);
+            app.give_way();
+            assert!(app.other_engine.is_none() && stop.try_recv().is_err());
+        }
+        app.serves = true;
+        app.other_engine = look(true);
+        app.give_way();
+        assert_eq!(stop.try_recv(), Ok(()));
+        assert!(!app.quitting(), "it waits for the other one to stop");
     }
 
     #[test]

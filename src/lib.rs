@@ -18,6 +18,7 @@ pub mod fx;
 pub mod identity;
 mod model_hardware;
 pub mod model_selection;
+pub mod other_engine;
 pub mod panel_ipc;
 pub mod pressure;
 pub mod settings;

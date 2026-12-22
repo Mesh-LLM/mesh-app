@@ -21,6 +21,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 sha2 = "0.10"
+ed25519-dalek = "3"
 tempfile = "3"
 fs2 = "0.4"
 rfd = "0.16"

@@ -154,7 +154,10 @@ impl App {
             self.queue_settings(settings::Settings::default());
             return;
         }
-        if let Err(error) = mesh_tray::private_reset::validate_default_profile() {
+        let ours = self.settings.console_port;
+        if let Err(error) = mesh_tray::private_reset::validate_default_profile()
+            .and_then(|_| mesh_tray::private_reset::ensure_no_other_runtime(ours))
+        {
             native::notice("Reset unavailable", &error);
             return;
         }

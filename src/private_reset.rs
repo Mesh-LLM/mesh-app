@@ -9,6 +9,8 @@ const STATE: [&str; 4] = [
     "last-mesh",
 ];
 const MARKER: &str = "private-reset-pending";
+const OTHER_RUNTIME: &str =
+    "Another Mesh runtime is active. Quit it before resetting this shared profile.";
 
 pub fn pending(launcher: &Path) -> bool {
     // A dangling link must also block startup.
@@ -29,43 +31,81 @@ pub fn validate_default_profile() -> Result<PathBuf, String> {
 }
 
 /// Refuse remaining tracked engines rather than interfering with another app.
-/// Scan the selected root and standard root, because CLI/Buzz can use either.
 pub fn ensure_no_runtime() -> Result<(), String> {
-    let default = crate::settings::mesh_profile()?.join("runtime");
-    check_runtime_locks(&default)?;
-    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
-        check_runtime_locks(&PathBuf::from(xdg).join("mesh-llm/runtime"))?;
-    }
-    if let Some(root) = std::env::var_os("MESH_LLM_RUNTIME_ROOT") {
-        check_runtime_locks(&PathBuf::from(root))?;
+    for root in runtime_roots()? {
+        check_runtime_locks(&root)?;
     }
     Ok(())
 }
 
-fn check_runtime_locks(root: &Path) -> Result<(), String> {
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.to_string()),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
-            continue;
-        }
-        match engine_holds(&entry.path().join("lock")) {
-            Ok(false) => {}
-            Ok(true) => {
-                return Err(
-                    "Another Mesh runtime is active. Quit it before resetting this shared profile."
-                        .into(),
-                );
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
+/// The selected root and the standard ones, because CLI/Buzz can use either.
+pub(crate) fn runtime_roots() -> Result<Vec<PathBuf>, String> {
+    let mut roots = vec![crate::settings::mesh_profile()?.join("runtime")];
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+        roots.push(PathBuf::from(xdg).join("mesh-llm/runtime"));
+    }
+    if let Some(root) = std::env::var_os("MESH_LLM_RUNTIME_ROOT") {
+        roots.push(PathBuf::from(root));
+    }
+    Ok(roots)
+}
+
+/// The same while the engine of this app runs, its console on port `ours`: a
+/// reset stops it and turns payments off before it looks, too late to refuse.
+pub fn ensure_no_other_runtime(ours: u16) -> Result<(), String> {
+    for root in runtime_roots()? {
+        check_other_runtimes(&root, ours)?;
+    }
+    Ok(())
+}
+
+fn check_other_runtimes(root: &Path, ours: u16) -> Result<(), String> {
+    for engine in live_engines(root)? {
+        if console_port(&engine?) != Some(ours) {
+            return Err(OTHER_RUNTIME.into());
         }
     }
     Ok(())
+}
+
+/// The port of the console of the engine in this folder, once it has one.
+pub(crate) fn console_port(engine: &Path) -> Option<u16> {
+    let owner = std::fs::read(engine.join("owner.json")).ok()?;
+    let owner: serde_json::Value = serde_json::from_slice(&owner).ok()?;
+    owner["api_port"].as_u64()?.try_into().ok()
+}
+
+fn check_runtime_locks(root: &Path) -> Result<(), String> {
+    match live_engines(root)?.into_iter().next() {
+        None => Ok(()),
+        // One that cannot be read may be running: a reset does not guess.
+        Some(Err(e)) => Err(e),
+        Some(Ok(_)) => Err(OTHER_RUNTIME.into()),
+    }
+}
+
+/// The folders of the engines running from this root, and an error for each
+/// entry that cannot be read.
+pub(crate) fn live_engines(root: &Path) -> Result<Vec<Result<PathBuf, String>>, String> {
+    match std::fs::read_dir(root) {
+        Ok(entries) => Ok(entries.filter_map(live_engine).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The folder of an engine, if `entry` is one and it runs.
+fn live_engine(entry: std::io::Result<std::fs::DirEntry>) -> Option<Result<PathBuf, String>> {
+    let held = entry.and_then(|entry| {
+        let folder = entry.file_type()?.is_dir();
+        let held = folder && engine_holds(&entry.path().join("lock"))?;
+        Ok(held.then(|| entry.path()))
+    });
+    match held {
+        Ok(engine) => engine.map(Ok),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(Err(e.to_string())),
+    }
 }
 
 /// Whether a live engine holds this instance file. The system lets go of it
@@ -245,6 +285,39 @@ mod tests {
         assert!(check_runtime_locks(root.path()).is_err());
         drop(file);
         assert!(check_runtime_locks(root.path()).is_ok());
+    }
+
+    #[test]
+    fn our_own_runtime_is_the_only_one_a_reset_may_start_beside() {
+        let root = tempfile::tempdir().unwrap();
+        let live = |id: &str, port: Option<u16>| {
+            let instance = root.path().join(id);
+            std::fs::create_dir(&instance).unwrap();
+            if let Some(port) = port {
+                let owner = format!(r#"{{"api_port":{port}}}"#);
+                std::fs::write(instance.join("owner.json"), owner).unwrap();
+            }
+            let file = std::fs::File::create(instance.join("lock")).unwrap();
+            fs2::FileExt::lock_exclusive(&file).unwrap();
+            file
+        };
+        let check = || check_other_runtimes(root.path(), 3232);
+        let _ours = live("1", Some(3232));
+        assert_eq!(check(), Ok(()));
+        for (id, port) in [("2", Some(3131)), ("3", None)] {
+            let other = live(id, port);
+            assert_eq!(check(), Err(OTHER_RUNTIME.into()), "{port:?}");
+            drop(other);
+            assert_eq!(check(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_runtime_that_cannot_be_read_blocks_reset() {
+        let root = tempfile::tempdir().unwrap();
+        // A folder where the lock should be.
+        std::fs::create_dir_all(root.path().join("123/lock")).unwrap();
+        assert!(check_runtime_locks(root.path()).is_err());
     }
 
     /// The engine opens its file on Windows without locking it.

@@ -131,6 +131,11 @@ fn get(port: u16, path: &str) -> Result<serde_json::Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| e.to_string())
 }
 
+/// The start of the node id the engine on `port` runs as.
+pub fn node_id(port: u16) -> Option<String> {
+    Some(get(port, "/api/status").ok()?["node_id"].as_str()?.into())
+}
+
 pub fn snapshot(port: u16) -> Snapshot {
     let Ok(value) = get(port, "/api/status") else {
         return Snapshot::default();
