@@ -69,6 +69,7 @@ fn main() {
             model: model.clone(),
             share_compute: settings.share_compute,
             isolated_network: true,
+            download_progress: None,
         })
         .expect("start tray engine");
         assert_ne!(

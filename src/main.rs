@@ -33,6 +33,27 @@ fn restart_delay(n: u32) -> Duration {
     }
 }
 
+/// When the next try comes.
+fn again(wait: Duration) -> String {
+    match wait.as_secs() / 60 {
+        0 => "Trying again in a few seconds.".into(),
+        min => format!("Trying again in {min} min."),
+    }
+}
+
+/// What to say of an engine that stopped by itself and is started again after
+/// `wait`. `no_files`: it could not download what it needs.
+fn stopped_text(code: &str, no_files: bool, wait: Duration) -> String {
+    let again = again(wait);
+    if no_files {
+        format!("{} {again}", mesh_tray::engine_runtime::FAILED)
+    } else if wait == POLL {
+        "Mesh stopped, restarting…".into()
+    } else {
+        format!("Mesh exited ({code}). {again} Open Chat shows startup details.")
+    }
+}
+
 struct Ui {
     /// What the engine is doing right now, e.g. "Loading Qwen3.8-27B…".
     status: MenuItem,
@@ -330,12 +351,16 @@ impl App {
             && (configured_models
                 || model.is_some()
                 || matches!(self.settings.connection, settings::Connection::Automatic));
+        let download_progress = mesh_tray::engine_runtime::progress_file(&self.root);
+        // Left over if the last engine was stopped halfway through.
+        let _ = std::fs::remove_file(&download_progress);
         Engine::start(lifecycle::EngineSpec {
             settings: self.settings.clone(),
             profile,
             model,
             share_compute: serve,
             isolated_network: false,
+            download_progress: Some(download_progress),
         })
     }
 
@@ -410,11 +435,19 @@ impl App {
             return "Mesh is restarting…".into();
         }
         if self.child.is_none() || !self.snapshot.running {
+            if let Some(line) = self
+                .child
+                .as_ref()
+                .and_then(|_| mesh_tray::engine_runtime::status(&self.root))
+            {
+                return line;
+            }
             // A first launch can sit on the macOS keychain prompt; say so
             // instead of failing, since killing the engine re-prompts.
-            if self
-                .started
-                .is_some_and(|at| at.elapsed() > Duration::from_secs(15))
+            if cfg!(target_os = "macos")
+                && self
+                    .started
+                    .is_some_and(|at| at.elapsed() > Duration::from_secs(15))
             {
                 return "Starting… allow keychain access if asked".into();
             }
@@ -689,14 +722,8 @@ impl App {
                             let wait = restart_delay(self.restarts);
                             self.restarts += 1;
                             self.restart_at = Some(Instant::now() + wait);
-                            self.error = Some(if wait == POLL {
-                                "Mesh stopped, restarting…".into()
-                            } else {
-                                format!(
-                                    "Mesh exited ({code}). Trying again in {} min; Open Chat shows startup details.",
-                                    wait.as_secs() / 60
-                                )
-                            });
+                            let no_files = mesh_tray::engine_runtime::failed(&self.root);
+                            self.error = Some(stopped_text(&code, no_files, wait));
                         } else {
                             self.error = Some(format!(
                                 "Mesh exited ({code}). Choose Open Chat to see startup details, then quit and reopen Mesh."
@@ -1057,8 +1084,24 @@ fn capture_logs(root: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn capture_logs(_: &std::path::Path) -> Result<(), String> {
+/// Without a console there is nowhere to print, so the tray's own messages and
+/// the engine's (it inherits these) go to mesh.log.
+#[cfg(windows)]
+fn capture_logs(root: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("mesh.log"))
+        .map_err(|e| e.to_string())?;
+    for stream in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        let handle = log.try_clone().map_err(|e| e.to_string())?;
+        // SAFETY: a live file handle, given away for the life of the process.
+        if unsafe { SetStdHandle(stream, handle.into_raw_handle()) } == 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+    }
     Ok(())
 }
 
@@ -1183,6 +1226,20 @@ mod transaction_tests {
         assert_eq!(restart_delay(1), Duration::from_secs(60));
         assert_eq!(restart_delay(2), Duration::from_secs(300));
         assert_eq!(restart_delay(9), Duration::from_secs(900));
+    }
+
+    #[test]
+    fn a_failed_download_says_what_to_check_and_when_it_is_tried_again() {
+        assert_eq!(
+            stopped_text("exit code: 1", true, POLL),
+            "Could not download the engine files. Check your connection and disk space. Trying again in a few seconds."
+        );
+        let later = stopped_text("exit code: 1", true, restart_delay(1));
+        assert!(later.contains("Check your connection") && later.ends_with("in 1 min."));
+        assert_eq!(
+            stopped_text("exit code: 1", false, restart_delay(2)),
+            "Mesh exited (exit code: 1). Trying again in 5 min. Open Chat shows startup details."
+        );
     }
 
     #[test]
@@ -1383,7 +1440,10 @@ mod transaction_tests {
         assert_eq!(retained_pid, Some(pid));
         assert!(still_alive);
         assert!(app.error.is_none());
-        assert!(app.status_line().contains("keychain"));
+        assert_eq!(
+            app.status_line().contains("keychain"),
+            cfg!(target_os = "macos")
+        );
     }
 
     #[test]
