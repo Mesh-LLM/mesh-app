@@ -281,6 +281,9 @@ fn errors(state: &State, own: Option<&String>) -> Vec<String> {
 
 /// What this computer is doing for the mesh now: a word and a line.
 fn headline(state: &State) -> (&'static str, String) {
+    if state.quitting {
+        return ("Closing…", "Mesh stops sharing first".into());
+    }
     if state.starting {
         // A first start can be fetching files: the status says how far it is.
         let line = match state.status.as_str() {
@@ -884,7 +887,8 @@ impl Render for Panel {
                             },
                             !st.sharing,
                         )
-                        .disabled(st.busy)
+                        // Mesh takes this one while it starts, not the others.
+                        .disabled(st.busy && !(st.starting && st.sharing))
                         .on_click(cx.listener(|p, _, _, cx| p.act("compute", cx))),
                     ),
             );
@@ -1142,17 +1146,6 @@ fn keep_in_view(scroll: &ScrollHandle, line: usize) {
     }
 }
 
-fn alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        pid != 0 && unsafe { libc::kill(pid as i32, 0) } == 0
-    }
-    #[cfg(not(unix))]
-    {
-        pid != 0
-    }
-}
-
 fn main() {
     #[cfg(all(feature = "visual-test", target_os = "macos"))]
     if let Some(output) =
@@ -1233,7 +1226,7 @@ fn main() {
                 .spawn(async move { Panel::load(r) })
                 .await;
             // The tray is gone: the panel has nothing to control.
-            if next.state.tray_pid != 0 && !alive(next.state.tray_pid) {
+            if next.state.tray_pid != 0 && !panel_ipc::alive(next.state.tray_pid) {
                 cx.update(|cx| cx.quit());
                 break;
             }
@@ -1399,6 +1392,11 @@ mod tests {
         );
         state.busy = true;
         assert_eq!(headline(&state).0, "Applying…");
+        let closing = State {
+            quitting: true,
+            ..state.clone()
+        };
+        assert_eq!(headline(&closing).0, "Closing…");
         // Nothing was changed: Mesh is only starting, and says how far it is.
         state.starting = true;
         state.status = mesh_tray::status::STARTING.into();

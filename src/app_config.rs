@@ -66,12 +66,45 @@ pub fn path(root: &Path) -> PathBuf {
     root.join("mesh-app.toml")
 }
 
+/// Windows refuses a file while another program, such as a backup, holds it:
+/// that passes, and says nothing of what is in the file.
+fn read_patiently(file: &Path) -> std::io::Result<String> {
+    use std::io::ErrorKind::{InvalidData, NotFound};
+    let mut tries = 20;
+    loop {
+        match std::fs::read_to_string(file) {
+            Err(e) if tries > 0 && !matches!(e.kind(), NotFound | InvalidData) => {
+                tries -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            read => return read,
+        }
+    }
+}
+
 impl AppConfig {
     pub fn load(root: &Path) -> Self {
-        std::fs::read_to_string(path(root))
-            .ok()
-            .and_then(|s| toml::from_str(&s).ok())
-            .unwrap_or_default()
+        let file = path(root);
+        let text = match read_patiently(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            // Also text in another encoding, which some Windows editors write.
+            read => read.map_err(|e| e.to_string()),
+        };
+        let config = text.and_then(|text| toml::from_str(&text).map_err(|e| e.to_string()));
+        config.unwrap_or_else(|e| {
+            // The next change writes this file: keep what was in it. One that
+            // may not be read can still be moved.
+            let kept = file.with_extension("toml.bad");
+            let result = std::fs::copy(&file, &kept)
+                .map(|_| ())
+                .or_else(|_| std::fs::rename(&file, &kept));
+            eprintln!(
+                "{} is unreadable ({e}), kept as {}: {result:?}",
+                file.display(),
+                kept.display()
+            );
+            Self::default()
+        })
     }
 
     pub fn save(&self, root: &Path) -> Result<(), String> {
@@ -117,6 +150,45 @@ pub fn label(model: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_unreadable_file_is_kept_before_it_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(AppConfig::load(dir.path()).model, None);
+        // Nothing to keep.
+        let kept = dir.path().join("mesh-app.toml.bad");
+        assert!(!kept.exists());
+        // A line cut short, and the UTF-16 PowerShell writes.
+        for text in [&b"model = "[..], &b"\xff\xfem\0o\0d\0e\0l\0"[..]] {
+            std::fs::write(path(dir.path()), text).unwrap();
+            AppConfig::load(dir.path()).save(dir.path()).unwrap();
+            assert_eq!(std::fs::read(&kept).unwrap(), text);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_held_for_a_moment_is_not_a_bad_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let config = AppConfig {
+            model: Some("chosen".into()),
+            ..Default::default()
+        };
+        config.save(dir.path()).unwrap();
+        let alone = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path(dir.path()))
+            .unwrap();
+        let backup = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(alone);
+        });
+        assert_eq!(AppConfig::load(dir.path()).model, config.model);
+        backup.join().unwrap();
+        assert!(!dir.path().join("mesh-app.toml.bad").exists());
+    }
+
     #[test]
     fn round_trips_and_ignores_unknown_models() {
         let dir = tempfile::tempdir().unwrap();

@@ -8,9 +8,6 @@ mesh-tray = { path = ".." }
 gpui-kit = "0.7"
 image = { version = "0.25", default-features = false }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 # Only the Windows executable carries an icon resource.
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

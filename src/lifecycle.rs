@@ -189,6 +189,12 @@ impl Engine {
     }
 }
 
+/// How [`supervise`] reports an engine that exited when asked, with an error:
+/// gone for certain, though not cleanly.
+pub const STOPPED_WITH: &str = "Mesh engine stopped with";
+/// The same for one that exited before it was asked to.
+pub const EXITED: &str = "Mesh engine exited unexpectedly";
+
 /// Own the child until it exits. A requested stop closes stdin, then kills
 /// the child if it has not exited within [`STOP_GRACE`].
 fn supervise(
@@ -208,13 +214,11 @@ fn supervise(
                 return if status.success() {
                     Ok(())
                 } else {
-                    Err(format!("Mesh engine stopped with {status}; see mesh.log"))
+                    Err(format!("{STOPPED_WITH} {status}; see mesh.log"))
                 };
             }
             Ok(Some(status)) => {
-                return Err(format!(
-                    "Mesh engine exited unexpectedly ({status}); see mesh.log"
-                ));
+                return Err(format!("{EXITED} ({status}); see mesh.log"));
             }
             Ok(None) => {}
             Err(e) => return Err(e.to_string()),

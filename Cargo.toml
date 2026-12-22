@@ -44,7 +44,7 @@ objc2-app-kit = "0.3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 clipboard-win = "5"
-windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_SystemInformation"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 # Manual, real-engine wallet check in a throwaway profile. harness = false so
 # it can serve the engine's built-in blobstore re-exec itself.

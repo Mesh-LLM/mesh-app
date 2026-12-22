@@ -51,6 +51,8 @@ pub struct State {
     pub activity: Option<crate::status::Activity>,
     /// The tray's pid; the panel quits when it is gone.
     pub tray_pid: u32,
+    /// The tray was asked to quit, and waits for its engine to stop.
+    pub quitting: bool,
     /// Bumped by Settings while the panel is open: bring the window forward.
     pub raise: u64,
 }
@@ -110,7 +112,8 @@ pub fn send(root: &Path, id: &str) -> Result<(), String> {
     std::fs::rename(&tmp, dir.join(format!("{nanos:032}"))).map_err(|e| e.to_string())
 }
 
-/// Pending actions, oldest first; each is removed as it is read.
+/// Pending actions, oldest first; each is removed as it is read. One that
+/// cannot be removed yet waits, or it would run again on every tick.
 pub fn take_commands(root: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(commands(root)) else {
         return Vec::new();
@@ -128,7 +131,7 @@ pub fn take_commands(root: &Path) -> Vec<String> {
         .into_iter()
         .filter_map(|p| {
             let id = std::fs::read_to_string(&p).ok();
-            let _ = std::fs::remove_file(&p);
+            std::fs::remove_file(&p).ok()?;
             id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
         })
         .collect()
@@ -145,9 +148,56 @@ pub fn read_state(root: &Path) -> Option<State> {
     serde_json::from_str(&std::fs::read_to_string(state_path(root)).ok()?).ok()
 }
 
+/// What the tray that runs here last published, if one does.
+pub fn running_tray(root: &Path) -> Option<State> {
+    read_state(root).filter(|state| alive(state.tray_pid))
+}
+
+/// Whether a process with this id is running.
+#[cfg(unix)]
+pub fn alive(pid: u32) -> bool {
+    // SAFETY: signal 0 checks for the process without sending anything.
+    pid != 0 && unsafe { libc::kill(pid as i32, 0) } == 0
+}
+
+#[cfg(windows)]
+pub fn alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    // SAFETY: the handle is checked, used and closed here. An exited process
+    // can still be opened, so ask whether it has finished.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let running = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        running
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_tray_that_quit_is_not_running() {
+        assert!(alive(std::process::id()));
+        assert!(!alive(0));
+        // Any program that ends on its own: this one, listing no tests.
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--list", "--exact", "nothing"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        // `child` still holds the ended process, so its id is not reused.
+        assert!(!alive(pid));
+    }
+
     #[test]
     fn typed_actions_round_trip() {
         let dir = tempfile::tempdir().unwrap();
