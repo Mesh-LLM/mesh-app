@@ -226,6 +226,8 @@ pub fn migrate_builtin_wallet(profile: &std::path::Path) -> Result<bool, String>
 
 #[cfg(test)]
 mod tests {
+    // The built-in wallet only ever shipped in the Mac app.
+    #[cfg(unix)]
     #[test]
     fn migrates_builtin_lexe_wallet_once_by_copy() {
         let profile = tempfile::tempdir().unwrap();
