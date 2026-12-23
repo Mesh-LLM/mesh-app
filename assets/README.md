@@ -1,13 +1,18 @@
-# Mesh jellyfish
+# Mesh artwork
 
-`mesh-jellyfish.png` is copied unchanged from Mesh-LLM/mesh-llm
-`website/src/assets/images/jelly-logo-color.png` at commit 11f4f9cca.
-`mesh-jellyfish.rgba` is its 32×32 RGBA raster (Pillow LANCZOS), embedded
-without an image-decoder dependency. macOS renders the alpha as a native
-template; other platforms retain the original colors.
+All files are made from the Mesh logo SVGs (the icon and the wordmark). The
+wordmark is MESH with LLM as a superscript, without the mark, which the panel
+already shows below it.
 
-`Mesh.icns` is the macOS application/Finder icon generated from the same colour
-PNG using macOS `sips` (16, 32, 128, 256, 512 pixel sizes, each with a 2× variant)
-and `iconutil -c icns`. It is copied into Contents/Resources before signing and
-referenced by CFBundleIconFile. The source is 180×180; larger representations are
-upscaled, not new higher-resolution artwork. The menu-bar template is unchanged.
+- `mesh-mark.a8` (256×256) and `mesh-wordmark.a8` are 8-bit alpha masks. The
+  panel colours them itself, so one file serves light and dark, and no image
+  decoder is needed.
+- `mesh-tray-template.rgba` (32×32) is the mark alone: macOS draws its alpha as
+  a menu-bar template.
+- `mesh-tray.rgba` (32×32) is the mark on a dark tile, readable on both light
+  and dark taskbars, for the other platforms.
+- `Mesh.icns` is the macOS application icon, the same tile at 1024 px. It is
+  copied into Contents/Resources before signing and referenced by
+  CFBundleIconFile.
+- `Mesh.ico` is the same tile at Windows sizes, for the panel window and its
+  taskbar button.

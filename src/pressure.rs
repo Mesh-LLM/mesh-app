@@ -2,6 +2,9 @@
 //! Activity Monitor graphs) and thermal pressure, both read from libSystem
 //! without spawning tools. `None` means calm, or not knowable here.
 
+/// Whether pressure can be read here at all.
+pub const SUPPORTED: bool = cfg!(target_os = "macos");
+
 /// Why the machine looks busy, for the menu's "Paused: …" line. `sharing`:
 /// this Mac is serving now, so heavy heat is likely its own doing.
 pub fn now(sharing: bool) -> Option<&'static str> {

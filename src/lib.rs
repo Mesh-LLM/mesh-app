@@ -1,4 +1,15 @@
 //! Launcher-owned pieces, separate from platform presentation.
+
+/// How the app names the machine it runs on.
+pub const THIS_COMPUTER: &str = if cfg!(target_os = "macos") {
+    "this Mac"
+} else if cfg!(windows) {
+    "this PC"
+} else {
+    "this computer"
+};
+
+pub mod advanced;
 pub mod agent_launch;
 pub mod agent_setup;
 pub mod app_config;

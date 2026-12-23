@@ -52,6 +52,30 @@ impl App {
         self.queue_settings(next);
     }
 
+    pub(super) fn change_advanced(&mut self, action: mesh_tray::panel_ipc::Action) {
+        let changed = mesh_tray::advanced::apply(&self.settings, &action, &self.memory_choices);
+        let next = match changed {
+            Ok(Some(next)) => next,
+            Ok(None) => return,
+            Err(e) => {
+                self.action_error = Some(e);
+                return;
+            }
+        };
+        // A model picked by hand that no longer fits goes back to automatic,
+        // so the panel never names a model that is not the one being shared.
+        if self.app.model.is_some() && self.app.chosen_model(next.memory_limit_gb).is_none() {
+            let mut app = self.app.clone();
+            app.model = None;
+            if let Err(e) = app.save(&self.root) {
+                self.action_error = Some(format!("Could not save preferences: {e}"));
+                return;
+            }
+            self.app = app;
+        }
+        self.queue_settings(next);
+    }
+
     pub(super) fn queue_settings(&mut self, next: settings::Settings) {
         if self.resetting || self.stopping.is_some() || self.pending_settings.is_some() {
             return;
@@ -109,7 +133,7 @@ impl App {
         }
         let confirmed = native::confirm(
             "Reset settings?",
-            "Stops this app’s engine and interrupts active requests.\n\n• Restores Public, Share Compute ON, ports 3232/9447. Public discovery and model downloads may resume.\n• Turns paying/charging OFF; clears allowance and model prices. Requires a healthy engine to verify this.\n• Retires private membership and policy. Your next private Mesh requires new invitations; old members may continue their old Mesh, not enter your new one. Public remains open to everyone.\n• Keeps owner credentials, wallet funds/history/settlements, engine config, models and logs.\n\nKeep other apps using this Mesh profile stopped. If shutdown fails, quit and reopen Mesh before retrying.",
+            "Stops this app’s engine and interrupts active requests.\n\n• Restores Public, Share Compute ON, ports 3232/9447 and the other Advanced settings. Public discovery and model downloads may resume.\n• Turns paying/charging OFF; clears allowance and model prices. Requires a healthy engine to verify this.\n• Retires private membership and policy. Your next private Mesh requires new invitations; old members may continue their old Mesh, not enter your new one. Public remains open to everyone.\n• Keeps owner credentials, wallet funds/history/settlements, engine config, models and logs.\n\nKeep other apps using this Mesh profile stopped. If shutdown fails, quit and reopen Mesh before retrying.",
             "Reset settings",
         );
         self.reset_if_confirmed(confirmed);

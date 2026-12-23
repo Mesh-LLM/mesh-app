@@ -7,10 +7,13 @@ edition = "2021"
 mesh-tray = { path = ".." }
 gpui-kit = "0.7"
 image = { version = "0.25", default-features = false }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Only the Windows executable carries an icon resource.
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [features]
 visual-test = ["dep:gpui-test", "dep:gpui-platform-test"]

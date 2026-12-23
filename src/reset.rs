@@ -5,15 +5,12 @@ use crate::settings::{Connection, Settings};
 
 /// The settings to start in `connection`, having forgotten the Mesh you were in.
 ///
-/// Ports are kept, because they describe this installation rather than any
+/// Everything else is kept, ports included, because it describes this installation rather than any
 /// relationship, and a switch that moved the console would look like a fault.
 pub fn switching_to(current: &Settings, connection: Connection) -> Settings {
     Settings {
         connection,
-        share_compute: current.share_compute,
-        console_port: current.console_port,
-        api_port: current.api_port,
-        share_rules: current.share_rules.clone(),
+        ..current.clone()
     }
 }
 
@@ -30,6 +27,8 @@ mod tests {
             console_port: 4242,
             api_port: 4243,
             share_rules: Default::default(),
+            memory_limit_gb: Some(8),
+            show_host: false,
         }
     }
 
@@ -41,6 +40,7 @@ mod tests {
         assert!(!after.share_compute);
         assert!(after.joins().is_empty());
         assert_eq!((after.console_port, after.api_port), (4242, 4243));
+        assert_eq!((after.memory_limit_gb, after.show_host), (Some(8), false));
     }
 
     #[test]

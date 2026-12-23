@@ -94,12 +94,13 @@ impl AppConfig {
         (p != FREE).then_some(p)
     }
 
-    /// The chosen model, only if it is a ladder rung that fits this machine.
-    pub fn chosen_model(&self) -> Option<&'static str> {
+    /// The chosen model, only if it is a ladder rung that fits this machine
+    /// and the memory limit.
+    pub fn chosen_model(&self, limit: Option<u16>) -> Option<&'static str> {
         let want = self.model.as_deref()?;
         LADDER
             .iter()
-            .find(|r| r.model == want && crate::model_selection::fits(r.model))
+            .find(|r| r.model == want && crate::model_selection::fits(r.model, limit))
             .map(|r| r.model)
     }
 }
@@ -133,7 +134,7 @@ mod tests {
         c.save(dir.path()).unwrap();
         let back = AppConfig::load(dir.path());
         assert_eq!(back, c);
-        assert_eq!(back.chosen_model(), None);
+        assert_eq!(back.chosen_model(None), None);
         let rung = LADDER[0].model;
         assert_eq!(back.price_for(rung), Some(LADDER[0].suggested));
         let mut c = back;
