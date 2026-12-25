@@ -53,11 +53,15 @@ pub fn builder(
         .console_ui(true)
         .config_path(profile.join("config.toml"))
         .isolated_config(false)
+        .enumerate_host(settings.show_host)
         // Long: the engine may sit on a first-run keychain prompt. Killing it
         // there just brings the prompt back, so the tray waits instead.
         .startup_timeout(std::time::Duration::from_secs(1800));
     builder = if share_compute {
-        let builder = builder.serve();
+        let mut builder = builder.serve();
+        if let Some(gb) = settings.memory_limit_gb {
+            builder = builder.max_vram_gb(crate::model_selection::engine_gb(gb));
+        }
         match model {
             Some(model) => builder.model(model),
             None => builder,
@@ -452,6 +456,25 @@ mod tests {
         assert!(joined.serving.models.is_empty());
         assert!(!joined.storage.isolated_config);
     }
+    #[test]
+    fn advanced_settings_reach_the_engine_and_default_to_its_own() {
+        let plain = config(&Settings::default(), Path::new("profile"), None);
+        assert_eq!(plain.serving.max_vram_gb, None);
+        assert!(plain.network.enumerate_host);
+        let settings = Settings {
+            memory_limit_gb: Some(8),
+            show_host: false,
+            ..Default::default()
+        };
+        let set = config(&settings, Path::new("profile"), None);
+        // 8 GB as people count memory, in the decimal GB the engine takes.
+        assert!((set.serving.max_vram_gb.unwrap() - 8.589_934_592).abs() < 1e-9);
+        assert!(!set.network.enumerate_host);
+        // A client loads no model, so it has nothing to limit.
+        let client = builder(&settings, Path::new("profile"), None, false).build();
+        assert_eq!(client.serving.max_vram_gb, None);
+    }
+
     #[test]
     fn public_mode_and_user_config_are_explicit() {
         let config = config(&Settings::default(), Path::new("profile"), None);

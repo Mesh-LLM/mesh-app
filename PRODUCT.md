@@ -32,7 +32,7 @@ restart requires an engine containing mesh-llm #1896; see DESIGN.md.
   limit, off by default), Get paid (one price for the served model) and Add
   funds (Lightning invoice, optional amount). Mesh keeps
   all money state; the tray only asks and displays. See DESIGN.md.
-- Native jellyfish menu is minimal: status, Settings… (the panel), Chat, Quit.
+- Native menu is minimal: status, Settings… (the panel), Chat, Quit.
   The panel holds every control, with a prominent Chat and a small Console
   link. No automatic chat opening. Stop only this app's retained child.
 - One machine identity: the child runs as the user against `~/.mesh-llm`, the
@@ -41,6 +41,10 @@ restart requires an engine containing mesh-llm #1896; see DESIGN.md.
   once, only when the machine has none, and never rewritten afterwards. Public
   and Private are flags on that one node, so switching modes preserves identity.
 - Launcher state is `~/.mesh-app/launcher.json` and `mesh.log`, and nothing else.
+- The panel shows what most people need. Whatever is left goes in Advanced,
+  folded by default, and only if the engine really applies it: a memory limit,
+  hiding this computer's name and GPU from the mesh, ports, the engine config
+  and the log.
 - One reset concept, not two: changing mode forgets the Mesh being left. No
   separate Start Over item. The machine identity, engine config and models are
   the user's and are never touched.

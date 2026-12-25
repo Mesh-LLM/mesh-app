@@ -68,6 +68,21 @@ pub fn activity(value: &serde_json::Value) -> Option<Activity> {
     })
 }
 
+/// The status line while the engine comes up with nothing more to say.
+pub const STARTING: &str = "Mesh is starting…";
+
+/// What people call the model this node serves, when this app did not pick it:
+/// the engine's own config declares it, or the engine chose it.
+pub fn served_name(s: &Snapshot) -> Option<String> {
+    let id = s.serving_models.first().filter(|_| s.running)?;
+    let name = short_model(&s.model_name);
+    Some(if name.is_empty() {
+        short_model(id)
+    } else {
+        name
+    })
+}
+
 /// Short, human status for the menu, from the engine's own state.
 pub fn describe(s: &Snapshot) -> String {
     let model = short_model(&s.model_name);
@@ -165,6 +180,22 @@ pub fn snapshot(port: u16) -> Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_model_the_app_did_not_pick_is_named_once_it_is_served() {
+        let mut s = Snapshot {
+            running: true,
+            model_name: "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M".into(),
+            ..Default::default()
+        };
+        assert_eq!(served_name(&s), None, "loading is not serving");
+        s.serving_models = vec!["3f9a0c".into()];
+        assert_eq!(served_name(&s).as_deref(), Some("Qwen3.8-27B"));
+        s.model_name.clear();
+        assert_eq!(served_name(&s).as_deref(), Some("3f9a0c"));
+        s.running = false;
+        assert_eq!(served_name(&s), None);
+    }
+
     #[test]
     fn unavailable_daemon_is_not_ready() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -5,7 +5,7 @@ Public/Private are flags on that node. Launcher state is `~/.mesh-app`
 (`launcher.json`, `mesh.log`). Changing mode forgets the Mesh being left, so
 there is no separate Start Over.
 
-OS-native jellyfish status menu, constructed once: a status line, Settings…,
+OS-native status menu, constructed once: a status line, Settings…,
 Chat, Quit. Every control lives in the panel (`mesh-panel`, a GPUI window in
 its own crate so the tray never links GPUI): Public/Private, invites, Share
 compute and Share-when rules, model and price, Payments, Chat (prominent),
@@ -182,16 +182,22 @@ No wallet migration or silent provider fallback is performed by the app.
 
 The tray owns model/pricing preferences as well as launcher settings. The panel
 reads one published `panel_ipc::State` snapshot; model and price edits use typed
-queued actions. Hardware eligibility is cached for the app lifetime; the automatic
-recommendation refreshes at engine start, not on the panel timer. Engine startup
+queued actions. Hardware eligibility and the automatic
+recommendation refresh at engine start, not on the panel timer. Engine startup
 still makes its own current-memory check. External edits to `mesh-app.toml` take
 effect after relaunch, not by live polling.
 
 The panel follows system light/dark appearance. Secondary buttons are transparent
 (ghost style); the window background stays opaque for reliable text contrast.
-Chat remains above the scrolling settings. Sharing conditions are disclosed on
-demand. Toolkit buttons/switches replace click-only div controls; OS VoiceOver
+Toolkit buttons/switches replace click-only div controls; OS VoiceOver
 verification remains separate from compilation.
+
+Advanced holds a memory limit (it caps the tray's own model pick as well as the
+engine's planning), whether other members see this computer's name and GPU, the
+two ports, and shortcuts to the engine config, the log and a restart. Each change
+is checked by the tray before the engine is stopped, so a port already in use
+leaves the running engine alone. Finer engine settings stay in `config.toml`,
+which the app opens and never rewrites.
 
 `mesh-panel --preview` is read-only sample data, with no profile reads, command
 writes, engine launch, or wallet activity. Set `MESH_PANEL_PREVIEW_THEME=light`
@@ -201,14 +207,27 @@ capture via `--capture=/absolute/path.png`. This feature uses the pinned GPUI
 backend test support directly; the umbrella Kit test feature currently resolves
 conflicting optional fast-backend dependencies in this workspace.
 
-Sharing conditions remain editable with Share compute off; expanding them always
-shows the day strip and the sunshine/time controls. The window defaults to
-520×800. Sunshine uses Open-Meteo only: the NSW/AEMO grid-price override and
-requests were removed. Existing `spare_power` preferences now mean sunshine
-only; the existing unknown-weather fail-open policy is unchanged. Preview capture
-can set `MESH_PANEL_PREVIEW_CONDITIONS=1` to show conditions while sharing is off.
+The window opens at 420×640. The Mesh mark is the state: lit while sharing, dim
+when not, when no model is loaded or when no engine runs, whatever the switch
+says, and a slow pulse only while requests are running or Mesh is starting or
+restarting. Under it, one word, one line and two buttons, the filled one being
+the likely next step. What went wrong goes there too, since the end of the list
+is out of sight. Then a flat list: Model, Network, and four folded sections, one
+open at a time (When to share, Use with your agent, Payments, Advanced). Each
+header shows its current setting. Colours are the brand's black and white only,
+with no accent. When the panel opens, or sharing starts, the five arms of the
+mark come in one after the other and join up, in under two seconds. Everything
+else that changes (a section unfolding, the mark lighting up or making room)
+takes a quarter of a second, can be reversed midway, and is skipped when the
+system asks for reduced motion. The controls never wait for an animation.
 
-Sharing conditions are always visible (no disclosure). Activity is compact and
-expanded by default immediately below Model, and can be collapsed. The remaining
-sections are Use with your agent, Pricing and wallet, Advanced, all collapsed by
-default. Applying state is shown in the header only, not repeated under sharing.
+When to share holds the hours window and, where the app can read it (macOS), the
+busy-machine pause. The sunshine condition was removed, with its weather and IP
+location requests. Older settings with `spare_power` turn the hours window on,
+10:00 to 15:00 unless other hours were chosen, so a machine that shared only when
+sunny never starts to share at night. `location` is ignored.
+
+`MESH_PANEL_PREVIEW_OPEN=rules|agent|payments|advanced` unfolds a section in the
+preview, `MESH_PANEL_PREVIEW_OFF=1` shows sharing switched off,
+`MESH_PANEL_PREVIEW_STOPPED=1` an engine that could not start, and
+`MESH_PANEL_PREVIEW_WORKING=1` shows requests running.

@@ -57,7 +57,11 @@ struct App {
     restart_at: Option<Instant>,
     /// Unexpected exits since the engine last came up; sets the next wait.
     restarts: u32,
+    /// What is wrong with the engine.
     error: Option<String>,
+    /// Why the last action did nothing. Gone with the next one; the engine is
+    /// fine, so this never stands in the way of Chat.
+    action_error: Option<String>,
     /// Log length when the current run was started, so a fatal line from an
     /// earlier run is never quoted as this run's reason.
     log_mark: u64,
@@ -78,31 +82,53 @@ struct App {
     raise: u64,
     automatic_model: Option<String>,
     available_models: Vec<String>,
+    memory_choices: Vec<u16>,
     command_revision: u64,
     /// BTC/USD in cents (0 = unknown), refreshed in the background.
     usd_per_btc: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// macOS draws the alpha as a template on light and dark menu bars; elsewhere
+/// the mark sits on its own tile, since a taskbar can be either.
+#[cfg(target_os = "macos")]
+const ICON: &[u8] = include_bytes!("../assets/mesh-tray-template.rgba");
+#[cfg(not(target_os = "macos"))]
+const ICON: &[u8] = include_bytes!("../assets/mesh-tray.rgba");
+
 fn icon() -> Icon {
-    // Mesh's existing jellyfish artwork, rasterized at tray resolution.
-    // macOS uses its alpha silhouette as a template on light and dark menu bars.
-    Icon::from_rgba(
-        include_bytes!("../assets/mesh-jellyfish.rgba").to_vec(),
-        32,
-        32,
-    )
-    .expect("valid bundled jellyfish icon")
+    Icon::from_rgba(ICON.to_vec(), 32, 32).expect("valid bundled icon")
 }
 
 #[cfg(test)]
 mod icon_tests {
     #[test]
-    fn bundled_jellyfish_has_transparency_and_visible_pixels() {
+    fn bundled_icon_has_transparency_and_visible_pixels() {
         super::icon();
-        let rgba = include_bytes!("../assets/mesh-jellyfish.rgba");
+        let rgba = super::ICON;
         assert_eq!(rgba.len(), 32 * 32 * 4);
         assert!(rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 0));
         assert!(rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 255));
+    }
+}
+
+/// The ladder models this machine can serve within the memory limit.
+fn available_models(limit: Option<u16>) -> Vec<String> {
+    mesh_tray::app_config::LADDER
+        .iter()
+        .filter(|r| mesh_tray::model_selection::fits(r.model, limit))
+        .map(|r| r.model.to_string())
+        .collect()
+}
+
+/// Open a file in the user's own editor, or its folder when nothing opens it.
+fn show_file(path: Result<PathBuf, String>) {
+    let shown = path.and_then(|path| {
+        open::that(&path)
+            .or_else(|_| open::that(path.parent().unwrap_or(&path)))
+            .map_err(|e| format!("{}: {e}", path.display()))
+    });
+    if let Err(e) = shown {
+        native::notice("Could not open the file", &e);
     }
 }
 
@@ -126,14 +152,11 @@ impl App {
             applied_price: None,
             published: None,
             raise: 0,
-            automatic_model: mesh_tray::model_selection::local_model(&settings.connection)
+            automatic_model: mesh_tray::model_selection::local_model(settings.memory_limit_gb)
                 .ok()
                 .flatten(),
-            available_models: mesh_tray::app_config::LADDER
-                .iter()
-                .filter(|r| mesh_tray::model_selection::fits(r.model))
-                .map(|r| r.model.to_string())
-                .collect(),
+            available_models: available_models(settings.memory_limit_gb),
+            memory_choices: mesh_tray::model_selection::memory_choices(),
             command_revision: 0,
             usd_per_btc: mesh_tray::fx::spawn_refresher(),
             root,
@@ -153,6 +176,7 @@ impl App {
             restart_at: None,
             restarts: 0,
             error: None,
+            action_error: None,
             log_mark: 0,
             open_when_ready: None,
             exit: false,
@@ -166,7 +190,7 @@ impl App {
         let chat = MenuItem::with_id("chat", "Chat", true, None);
         let panel = MenuItem::with_id("panel", "Settings…", true, None);
         let quit = MenuItem::with_id("quit", "Quit Mesh", true, None);
-        let status = MenuItem::with_id("status", "Mesh is starting…", false, None);
+        let status = MenuItem::with_id("status", status::STARTING, false, None);
         // Every control lives in the panel; the tray menu stays minimal.
         menu.append_items(&[
             &status,
@@ -198,9 +222,11 @@ impl App {
             return;
         }
         self.restart_at = None;
-        self.automatic_model = mesh_tray::model_selection::local_model(&self.settings.connection)
+        let limit = self.settings.memory_limit_gb;
+        self.automatic_model = mesh_tray::model_selection::local_model(limit)
             .ok()
             .flatten();
+        self.available_models = available_models(limit);
         self.error = None;
         self.log_mark = std::fs::metadata(self.root.join("mesh.log"))
             .map(|m| m.len())
@@ -217,12 +243,7 @@ impl App {
 
     fn spawn(&mut self) -> Result<Engine, String> {
         for port in [self.settings.console_port, self.settings.api_port] {
-            if std::net::TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                Duration::from_millis(100),
-            )
-            .is_ok()
-            {
+            if mesh_tray::advanced::port_taken(port) {
                 return Err(format!(
                     "Port {port} is already in use. Existing service left unchanged."
                 ));
@@ -293,10 +314,10 @@ impl App {
             )
             .map_err(|e| e.to_string())?;
             None
-        } else if let Some(chosen) = self.app.chosen_model() {
+        } else if let Some(chosen) = self.app.chosen_model(self.settings.memory_limit_gb) {
             Some(chosen.to_string())
         } else {
-            mesh_tray::model_selection::local_model(&self.settings.connection)?
+            mesh_tray::model_selection::local_model(self.settings.memory_limit_gb)?
         };
         self.spawned_model = model.clone();
         if let Some(model) = model.as_deref() {
@@ -351,7 +372,7 @@ impl App {
                 "http://127.0.0.1:{}{path}",
                 self.settings.console_port
             )) {
-                self.error = Some(format!("Could not open browser: {e}"));
+                self.action_error = Some(format!("Could not open browser: {e}"));
             }
         } else {
             self.open_when_ready = Some(path);
@@ -397,7 +418,7 @@ impl App {
             {
                 return "Starting… allow keychain access if asked".into();
             }
-            return "Mesh is starting…".into();
+            return status::STARTING.into();
         }
         // Engine ids can be content hashes; show the ladder name instead.
         let mut text = status::describe(&self.snapshot);
@@ -428,6 +449,7 @@ impl App {
         if self.resetting && id != "quit" {
             return;
         }
+        self.action_error = None;
         if let Ok(action) = serde_json::from_str::<mesh_tray::panel_ipc::Action>(id) {
             self.change_preference(action);
             return;
@@ -493,6 +515,10 @@ impl App {
             "invite" => self.invite(),
             "join" => self.join(),
             "reset" => self.reset_settings(),
+            // Also how an edited engine config is applied.
+            "restart" if !self.compute_view().1 => self.queue_settings(self.settings.clone()),
+            "config" => show_file(settings::mesh_profile().map(|p| p.join("config.toml"))),
+            "log" => show_file(Ok(self.root.join("mesh.log"))),
             "quit" => self.quit(),
             _ => {}
         }
@@ -505,6 +531,10 @@ impl App {
         }
         let mut next = self.app.clone();
         let model_changed = match action {
+            Action::SetMemoryLimit(_) | Action::SetShowHost(_) | Action::SetPorts { .. } => {
+                self.change_advanced(action);
+                return;
+            }
             Action::SetSpending {
                 enabled,
                 daily_limit_sats,
@@ -520,7 +550,7 @@ impl App {
                     .as_ref()
                     .is_some_and(|m| !self.available_models.contains(m))
                 {
-                    self.error = Some("That model is not available on this machine.".into());
+                    self.action_error = Some("That model is not available on this machine.".into());
                     return;
                 }
                 let changed = next.model != model;
@@ -544,7 +574,7 @@ impl App {
                     self.queue_settings(self.settings.clone());
                 }
             }
-            Err(e) => self.error = Some(format!("Could not save preferences: {e}")),
+            Err(e) => self.action_error = Some(format!("Could not save preferences: {e}")),
         }
     }
 
@@ -555,7 +585,8 @@ impl App {
             .spawned_model
             .as_deref()
             .filter(|_| self.snapshot.running && !self.snapshot.serving_models.is_empty())
-            .map(|m| mesh_tray::app_config::label(m).to_string());
+            .map(|m| mesh_tray::app_config::label(m).to_string())
+            .or_else(|| status::served_name(&self.snapshot));
         let model_id = self
             .spawned_model
             .clone()
@@ -565,12 +596,19 @@ impl App {
             goose_available: mesh_tray::agent_launch::find_agent("goose").is_some(),
             pi_available: mesh_tray::agent_launch::find_agent("pi").is_some(),
             api_port: self.settings.api_port,
+            console_port: self.settings.console_port,
+            memory_limit_gb: self.settings.memory_limit_gb,
+            memory_choices: self.memory_choices.clone(),
+            show_host: self.settings.show_host,
             rules: self.settings.share_rules.clone(),
             preferences: self.app.clone(),
             automatic_model: self.automatic_model.clone(),
             available_models: self.available_models.clone(),
             command_revision: self.command_revision,
             error: self.error.clone(),
+            action_error: self.action_error.clone(),
+            stopped: self.child.is_none() && self.error.is_some(),
+            starting: self.starting(),
             status: self.status_line(),
             sharing,
             busy,
@@ -726,6 +764,14 @@ impl App {
             self.next_poll = Instant::now() + POLL;
         }
     }
+    /// The engine is coming up and no change waits to be applied.
+    fn starting(&self) -> bool {
+        self.started.is_some()
+            && self.stopping.is_none()
+            && self.pending_settings.is_none()
+            && !self.resetting
+    }
+
     /// Requested sharing state, and whether an engine restart is in flight.
     fn compute_view(&self) -> (bool, bool) {
         let busy = self.resetting
@@ -775,7 +821,7 @@ impl App {
         });
     }
 
-    /// The user's choice, unless a power/sunshine rule pauses it.
+    /// The user's choice, unless a sharing rule pauses it.
     fn effective_share(&self) -> bool {
         self.settings.share_compute && self.share.allows()
     }
@@ -787,9 +833,9 @@ impl App {
             && self.stopping.is_none()
             && self.pending_settings.is_none()
             && !self.resetting;
-        let model_changed = self.spawned_share
-            && self.app.chosen_model().is_some()
-            && self.app.chosen_model() != self.spawned_model.as_deref();
+        let chosen = self.app.chosen_model(self.settings.memory_limit_gb);
+        let model_changed =
+            self.spawned_share && chosen.is_some() && chosen != self.spawned_model.as_deref();
         if idle && (self.effective_share() != self.spawned_share || model_changed) {
             self.queue_settings(self.settings.clone());
         }
@@ -808,7 +854,7 @@ impl App {
                         p.share_rules = rules;
                     }
                 }
-                Err(e) => self.error = Some(e),
+                Err(e) => self.action_error = Some(e),
             }
         }
         let rules = self.settings.share_rules.clone();
@@ -1300,6 +1346,20 @@ mod transaction_tests {
     }
 
     #[test]
+    fn a_start_is_not_shown_as_a_change_being_applied() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        app.started = Some(Instant::now());
+        app.publish_state();
+        let state = app.published.clone().unwrap();
+        assert!(state.busy && state.starting);
+        app.pending_settings = Some(app.settings.clone());
+        app.publish_state();
+        let state = app.published.clone().unwrap();
+        assert!(state.busy && !state.starting);
+    }
+
+    #[test]
     fn multiline_warning_keeps_header_short() {
         let root = tempfile::tempdir().unwrap();
         let mut app = app(root.path());
@@ -1428,6 +1488,43 @@ mod panel_action_tests {
             AppConfig::load(root.path()).price_for(LADDER[2].model),
             None
         );
+    }
+
+    /// What the panel is told: the engine's error, then the last action's.
+    fn shown(app: &mut App) -> (Option<String>, Option<String>) {
+        app.publish_state();
+        let state = app.published.as_ref().unwrap();
+        (state.error.clone(), state.action_error.clone())
+    }
+
+    #[test]
+    fn a_refused_action_says_so_until_the_next_one_and_is_no_engine_error() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::new(root.path().into(), settings::Settings::default());
+        app.change_preference(Action::SetModel(Some("?".into())));
+        assert!(app.error.is_none());
+        let (engine, action) = shown(&mut app);
+        assert_eq!(engine, None);
+        assert!(action.unwrap().contains("not available"));
+        app.dispatch("nothing");
+        assert_eq!(shown(&mut app), (None, None));
+    }
+
+    #[test]
+    fn a_refused_port_is_told_beside_the_reason_nothing_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::new(root.path().into(), settings::Settings::default());
+        let down = "Port 3232 is already in use.";
+        app.error = Some(down.into());
+        // Taken as well, by a listener of our own.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = taken.local_addr().unwrap().port();
+        let console = app.settings.console_port;
+        app.change_preference(Action::SetPorts { api, console });
+        let (engine, action) = shown(&mut app);
+        assert_eq!(engine.as_deref(), Some(down));
+        assert!(action.unwrap().contains(&api.to_string()));
+        assert!(app.pending_settings.is_none());
     }
 
     #[test]

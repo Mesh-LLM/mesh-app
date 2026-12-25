@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 pub struct State {
     pub status: String,
     pub api_port: u16,
+    pub console_port: u16,
+    pub memory_limit_gb: Option<u16>,
+    /// Limits this machine can offer, smallest first.
+    pub memory_choices: Vec<u16>,
+    pub show_host: bool,
     pub goose_available: bool,
     pub pi_available: bool,
     pub rules: crate::share_rules::ShareRules,
@@ -17,11 +22,19 @@ pub struct State {
     pub available_models: Vec<String>,
     /// Last processed command, including a cancelled native confirmation.
     pub command_revision: u64,
+    /// What is wrong with the engine.
     pub error: Option<String>,
+    /// Why the last action did nothing, whether the engine runs or not.
+    pub action_error: Option<String>,
+    /// No engine runs, and `error` says why. `sharing` is what the user asked
+    /// for, so it can be true here.
+    pub stopped: bool,
+    /// The engine is coming up and no change waits to be applied.
+    pub starting: bool,
     pub sharing: bool,
     pub busy: bool,
     pub share_status: String,
-    /// Friendly name of the model being served, if any.
+    /// Name of the model being served, if any, whoever picked it.
     pub serving: Option<String>,
     /// Engine model id being served (for the agent setup prompt).
     pub model_id: Option<String>,
@@ -61,6 +74,12 @@ pub enum Action {
     SetPrice {
         model: String,
         price: crate::app_config::Price,
+    },
+    SetMemoryLimit(Option<u16>),
+    SetShowHost(bool),
+    SetPorts {
+        api: u16,
+        console: u16,
     },
 }
 
