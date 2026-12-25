@@ -49,4 +49,8 @@ jobs:
         if: runner.os == 'Windows'
         with:
           name: mesh-tray-windows-x86_64
-          path: target/release/mesh-tray.exe
+          # The tray opens its settings with mesh-panel.exe, next to it.
+          path: |
+            target/release/mesh-tray.exe
+            target/release/mesh-panel.exe
+          if-no-files-found: error
