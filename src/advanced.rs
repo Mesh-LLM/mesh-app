@@ -1,6 +1,7 @@
 //! Advanced changes, checked before the running engine is touched.
 use crate::panel_ipc::Action;
 use crate::settings::Settings;
+use std::io::ErrorKind;
 use std::time::Duration;
 
 /// Whether something on this computer already answers on `port`.
@@ -10,6 +11,26 @@ pub fn port_taken(port: u16) -> bool {
         Duration::from_millis(100),
     )
     .is_ok()
+}
+
+/// Why the engine could not listen on `port`, if it could not.
+fn port_refusal(port: u16) -> Option<String> {
+    if port_taken(port) {
+        return Some(refusal(port, ErrorKind::AddrInUse));
+    }
+    let error = std::net::TcpListener::bind(("127.0.0.1", port)).err()?;
+    Some(refusal(port, error.kind()))
+}
+
+/// Nobody answers on a port that Windows sets aside, for a virtual machine for
+/// example, or that Unix keeps for the system: only opening it tells.
+fn refusal(port: u16, error: ErrorKind) -> String {
+    if error == ErrorKind::AddrInUse {
+        format!("Port {port} is already in use. Nothing changed.")
+    } else {
+        let here = crate::THIS_COMPUTER;
+        format!("Port {port} can't be used on {here}. Nothing changed.")
+    }
 }
 
 /// The settings `action` leads to; `None` when there is nothing to change.
@@ -29,11 +50,9 @@ pub fn apply(
             (next.api_port, next.console_port) = (api, console);
             next.validate()?;
             let ours = [current.api_port, current.console_port];
-            if let Some(port) = [api, console]
-                .into_iter()
-                .find(|p| !ours.contains(p) && port_taken(*p))
-            {
-                return Err(format!("Port {port} is already in use. Nothing changed."));
+            let mut others = [api, console].into_iter().filter(|p| !ours.contains(p));
+            if let Some(refused) = others.find_map(port_refusal) {
+                return Err(refused);
             }
         }
         _ => {}
@@ -80,5 +99,18 @@ mod tests {
         let other = Settings::default();
         let refused = ports(&other, port, other.console_port).unwrap_err();
         assert!(refused.contains("already in use"), "{refused}");
+    }
+
+    #[test]
+    fn a_port_the_system_keeps_is_refused_for_that_reason() {
+        let taken = refusal(4242, ErrorKind::AddrInUse);
+        assert!(taken.contains("already in use"), "{taken}");
+        let kept = refusal(4242, ErrorKind::PermissionDenied);
+        assert!(kept.contains("can't be used"), "{kept}");
+        // A port that was just closed is free again.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        assert_eq!(port_refusal(port), None);
     }
 }

@@ -1,8 +1,9 @@
 # Mesh artwork
 
-All files are made from the Mesh logo SVGs (the icon and the wordmark). The
-wordmark is MESH with LLM as a superscript, without the mark, which the panel
-already shows below it.
+All files are made from the Mesh logo of Mesh-LLM/mesh-llm#3484: its source is
+`mesh/docs/mesh-llm-lockup-black.svg` there, the mark and the wordmark in one
+SVG. The wordmark is MESH with LLM as a superscript, without the mark, which the
+panel already shows below it.
 
 - `mesh-mark.a8` (256×256) and `mesh-wordmark.a8` are 8-bit alpha masks. The
   panel colours them itself, so one file serves light and dark, and no image

@@ -268,9 +268,10 @@ fn still_true(error: Option<String>, busy: bool) -> Option<String> {
 
 /// What to show in red: the engine's error first, then what became of the last
 /// click, which never hides it. The headline already gives the engine's when
-/// nothing runs.
+/// nothing runs, unless it says that Mesh is starting or applying a change.
 fn errors(state: &State, own: Option<&String>) -> Vec<String> {
-    let engine = state.error.iter().filter(|_| !state.stopped);
+    let in_headline = state.stopped && !state.starting && !state.busy;
+    let engine = state.error.iter().filter(|_| !in_headline);
     engine
         .chain(&state.action_error)
         .chain(own)
@@ -1444,6 +1445,9 @@ mod tests {
         let refused = "Port 4242 is already in use. Nothing changed.";
         state.action_error = Some(refused.into());
         assert_eq!(errors(&state, None), [refused]);
+        // Now the headline says "Applying…" instead.
+        state.busy = true;
+        assert_eq!(errors(&state, None), ["Mesh is still stopping…", refused]);
         assert_eq!(still_true(own.clone(), true), own);
         assert_eq!(still_true(own, false), None);
         let ports = Some("The two ports must be different.".to_string());

@@ -223,9 +223,9 @@ system asks for reduced motion. The controls never wait for an animation.
 
 When to share holds the hours window and, where the app can read it (macOS), the
 busy-machine pause. The sunshine condition was removed, with its weather and IP
-location requests: `spare_power` and `location` in older settings are ignored,
-so a machine that shared only when sunny now shares whenever its other
-conditions allow.
+location requests. Older settings with `spare_power` turn the hours window on,
+10:00 to 15:00 unless other hours were chosen, so a machine that shared only when
+sunny never starts to share at night. `location` is ignored.
 
 `MESH_PANEL_PREVIEW_OPEN=rules|agent|payments|advanced` unfolds a section in the
 preview, `MESH_PANEL_PREVIEW_OFF=1` shows sharing switched off,

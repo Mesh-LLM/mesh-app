@@ -12,7 +12,7 @@ pub const STABLE_CHECKS: u32 = 2;
 pub const YIELD_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(from = "SavedRules")]
 pub struct ShareRules {
     /// Share only between `hours` (local time).
     pub hours_on: bool,
@@ -30,6 +30,41 @@ impl Default for ShareRules {
                 end: 15 * 60,
             },
             yield_busy: false,
+        }
+    }
+}
+
+/// The rules as any version saved them.
+#[derive(Deserialize)]
+#[serde(default)]
+struct SavedRules {
+    hours_on: bool,
+    hours: Hours,
+    yield_busy: bool,
+    /// "Only when sunny", which older versions read from the weather.
+    spare_power: bool,
+}
+
+impl Default for SavedRules {
+    fn default() -> Self {
+        let rules = ShareRules::default();
+        Self {
+            hours_on: rules.hours_on,
+            hours: rules.hours,
+            yield_busy: rules.yield_busy,
+            spare_power: false,
+        }
+    }
+}
+
+impl From<SavedRules> for ShareRules {
+    /// Someone who shared only when it was sunny shares during the hours, which
+    /// are the middle of the day unless they chose others: never all night.
+    fn from(saved: SavedRules) -> Self {
+        Self {
+            hours_on: saved.hours_on || saved.spare_power,
+            hours: saved.hours,
+            yield_busy: saved.yield_busy,
         }
     }
 }
@@ -232,14 +267,23 @@ mod tests {
     }
 
     #[test]
-    fn settings_from_the_sunshine_version_still_load() {
-        let rules: ShareRules = serde_json::from_str(
-            r#"{"spare_power":true,"hours_on":true,"location":{"lat":-33.87,"lon":151.21}}"#,
-        )
-        .unwrap();
-        assert!(rules.hours_on, "the other choices are kept");
-        let sunny_only: ShareRules = serde_json::from_str(r#"{"spare_power":true}"#).unwrap();
-        assert_eq!(sunny_only, ShareRules::default());
+    fn sharing_only_when_sunny_becomes_sharing_in_the_middle_of_the_day() {
+        let load = |saved: &str| serde_json::from_str::<ShareRules>(saved).unwrap();
+        let sunny = load(r#"{"spare_power":true,"location":{"lat":-33.87,"lon":151.21}}"#);
+        assert!(evaluate(&sunny, read(12 * 60)).is_ok());
+        assert_eq!(
+            evaluate(&sunny, read(23 * 60)).unwrap_err(),
+            "Paused: outside 10:00–15:00"
+        );
+        // Their own hours are kept, and so is the choice to switch them off.
+        let both = load(r#"{"spare_power":true,"hours_on":true,"hours":{"start":480,"end":1080}}"#);
+        assert_eq!(both.hours, parse_hours("8-18").unwrap());
+        let off = ShareRules {
+            hours_on: false,
+            ..sunny
+        };
+        assert_eq!(load(&serde_json::to_string(&off).unwrap()), off);
+        assert_eq!(load(r#"{"spare_power":false}"#), ShareRules::default());
     }
 
     #[test]
