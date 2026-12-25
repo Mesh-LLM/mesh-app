@@ -19,13 +19,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Windows temporarily disabled; restore windows-latest to re-enable.
-        # os: [ubuntu-24.04, windows-latest, macos-15]
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
+      # As in mesh-llm: the engine's debug symbols alone would fill a runner.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@v5
       - name: Linux native development libraries
@@ -37,7 +38,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo build --locked
-      - run: cargo test --locked
+      # embedded_restart needs an engine that starts as a child process and a
+      # Reset that works, which Windows does not have yet.
+      - run: cargo test --locked ${{ runner.os == 'Windows' && '--lib --bins' || '' }}
       - run: cargo clippy --locked --all-targets -- -D warnings
       - name: Windows tray executable
         if: runner.os == 'Windows'
@@ -46,4 +49,8 @@ jobs:
         if: runner.os == 'Windows'
         with:
           name: mesh-tray-windows-x86_64
-          path: target/release/mesh-tray.exe
+          # The tray opens its settings with mesh-panel.exe, next to it.
+          path: |
+            target/release/mesh-tray.exe
+            target/release/mesh-panel.exe
+          if-no-files-found: error
