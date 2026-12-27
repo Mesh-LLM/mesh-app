@@ -1,6 +1,18 @@
 //! An isolated agent profile and a user-owned terminal session, not another Mesh node.
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+mod goose_desktop;
+
+/// What Buzz gives the agents it manages. These are the user's own.
+#[cfg(windows)]
+const NOT_FOR_AGENTS: [&str; 4] = [
+    "BUZZ_MANAGED_AGENT",
+    "BUZZ_MANAGED_AGENT_START_NONCE",
+    "BUZZ_PRIVATE_KEY",
+    "BUZZ_AUTH_TAG",
+];
+
 pub fn config() -> String {
     let mut text = String::from("GOOSE_PROVIDER: openai\nGOOSE_MODE: approve\nextensions:\n  developer:\n    name: developer\n    type: builtin\n    enabled: true\n    bundled: true\n    available_tools: [shell]\n  skills:\n    name: skills\n    type: platform\n    enabled: true\n    bundled: true\n");
     for name in [
@@ -36,13 +48,20 @@ pub fn script(goose: &Path, profile: &Path, folder: &Path, port: u16, model: &st
     )
 }
 
-/// Whether Mesh can start this agent for the user, which only macOS offers. The
-/// tray asks on every tick, so nothing is searched elsewhere: a Windows `PATH`
-/// can hold a network folder, and one that is gone holds the menu for 40 s.
+/// Whether Mesh can start this agent for the user: goose and pi in a terminal on
+/// macOS, Goose's desktop application on Windows. The tray asks on every tick, so
+/// `PATH` is not searched on Windows: it can hold a network folder, and one that
+/// is gone holds the menu for 40 s.
 pub fn offered(name: &str) -> bool {
-    cfg!(target_os = "macos") && find_agent(name).is_some()
+    cfg!(any(target_os = "macos", windows)) && find_agent(name).is_some()
 }
 
+#[cfg(windows)]
+pub fn find_agent(name: &str) -> Option<PathBuf> {
+    (name == "goose").then(goose_desktop::program).flatten()
+}
+
+#[cfg(unix)]
 pub fn find_agent(name: &str) -> Option<PathBuf> {
     if !matches!(name, "goose" | "pi") {
         return None;
@@ -63,19 +82,11 @@ pub fn find_agent(name: &str) -> Option<PathBuf> {
         .find(|p| executable(p))
 }
 
+#[cfg(unix)]
 fn executable(path: &Path) -> bool {
-    let Ok(metadata) = path.metadata() else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        metadata.is_file()
-    }
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
 }
 
 pub fn pi_config(port: u16, model: &str) -> String {
@@ -154,6 +165,26 @@ pub fn prepare(
     }
     let _ = launch.keep();
     Ok(command)
+}
+
+/// Open the agent on this Mesh, in `folder`.
+pub fn launch(
+    agent: &str,
+    root: &Path,
+    folder: &Path,
+    port: u16,
+    model: &str,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // The only one offered here.
+        let _ = agent;
+        goose_desktop::open(root, folder, port, model)
+    }
+    #[cfg(not(windows))]
+    {
+        open_terminal(&prepare(agent, root, folder, port, model)?)
+    }
 }
 
 pub fn open_terminal(command: &Path) -> Result<(), String> {

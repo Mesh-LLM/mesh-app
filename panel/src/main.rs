@@ -199,6 +199,8 @@ impl Panel {
     }
 
     fn act(&mut self, id: &str, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        panel_ipc::let_in_front(self.state.tray_pid);
         self.error = if self.preview {
             Some(PREVIEW.into())
         } else {
