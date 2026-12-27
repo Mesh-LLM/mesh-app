@@ -1047,11 +1047,11 @@ impl Render for Panel {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .when(cfg!(target_os = "macos") && st.goose_available, |d| d.child(
+                    .when(st.goose_available, |d| d.child(
                         chip("launch-goose", "Open Goose…", true)
                             .on_click(cx.listener(|p, _, _, cx| p.act("goose", cx))),
                     ))
-                    .when(cfg!(target_os = "macos") && st.pi_available, |d| d.child(
+                    .when(st.pi_available, |d| d.child(
                         chip("launch-pi", "Open Pi…", true)
                             .on_click(cx.listener(|p, _, _, cx| p.act("pi", cx))),
                     ))
