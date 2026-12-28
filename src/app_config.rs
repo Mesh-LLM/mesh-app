@@ -85,7 +85,7 @@ pub fn path(root: &Path) -> PathBuf {
 
 /// Windows refuses a file while another program, such as a backup, holds it:
 /// that passes, and says nothing of what is in the file.
-fn read_patiently(file: &Path) -> std::io::Result<String> {
+pub(crate) fn read_patiently(file: &Path) -> std::io::Result<String> {
     use std::io::ErrorKind::{InvalidData, NotFound};
     let mut tries = 20;
     loop {
@@ -160,6 +160,15 @@ impl AppConfig {
                 .map(|r| r.suggested)
         })?;
         (p != FREE).then_some(p)
+    }
+
+    /// These preferences with every model free. Without a price of its own, a
+    /// ladder model would get its suggested one.
+    pub fn free_of_charge(&self) -> Self {
+        Self {
+            prices: LADDER.iter().map(|r| (r.model.into(), FREE)).collect(),
+            ..self.clone()
+        }
     }
 
     /// The chosen model, only if it is a ladder rung that fits this machine

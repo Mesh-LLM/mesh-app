@@ -41,6 +41,7 @@ restart requires an engine containing mesh-llm #1896; see DESIGN.md.
   once, only when the machine has none, and never rewritten afterwards. Public
   and Private are flags on that one node, so switching modes preserves identity.
 - Launcher state is `~/.mesh-app/launcher.json` and `mesh.log`, and nothing else.
+  A log that is full starts again; the one before stays as `mesh.log.old`.
 - The panel shows what most people need. Whatever is left goes in Advanced,
   folded by default, and only if the engine really applies it: a memory limit,
   the folder of the models,

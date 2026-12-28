@@ -54,6 +54,8 @@ Filename: "{app}\mesh-tray.exe"; Description: "Open Mesh"; Flags: nowait postins
 [Code]
 const
   StillOpen = 'Mesh is still open. Quit it from its icon near the clock, then try again.';
+  OtherOpen = 'Mesh is installed, but another copy of it is still open. Quit that one from its icon near the clock, then open Mesh.';
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
 
 // Windows neither replaces nor removes programs that run: make an open Mesh
 // quit first. This waits until its engine has stopped too. 1 is what Mesh
@@ -76,6 +78,21 @@ begin
   Result := '';
   if not MeshIsClosed() then
     Result := StillOpen;
+end;
+
+// Someone who tried the zip first may still have that copy open, and starting
+// with Windows. Only one Mesh runs at a time: "Open Mesh" would show the old one.
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Command: String;
+begin
+  if CurStep <> ssPostInstall then
+    Exit;
+  if RegQueryStringValue(HKCU, RunKey, 'Mesh', Command) then
+    if Pos('mesh-tray.exe', Lowercase(Command)) > 0 then
+      RegWriteStringValue(HKCU, RunKey, 'Mesh', ExpandConstant('"{app}\mesh-tray.exe" --at-login'));
+  if not MeshIsClosed() then
+    SuppressibleMsgBox(OtherOpen, mbInformation, MB_OK, IDOK);
 end;
 
 // Once the user has said yes, and before anything is removed.

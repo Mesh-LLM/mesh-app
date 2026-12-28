@@ -99,6 +99,14 @@ impl ShareControl {
         let _ = self.rules_tx.send(rules.clone());
     }
 
+    /// Go by other rules from now on, as a launch does.
+    pub fn replace(&mut self, rules: &ShareRules) {
+        self.gate = Gate::starting(share_rules::evaluate(rules, Readings::quick()));
+        self.first = true;
+        while self.results.try_recv().is_ok() {}
+        self.reset(rules);
+    }
+
     /// One line for the panel: sharing now, or why it is paused.
     pub fn status_text(&self, rules: &ShareRules, user_sharing: bool) -> String {
         match (user_sharing, self.gate.status()) {

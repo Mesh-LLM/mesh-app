@@ -23,6 +23,14 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 const POLL: Duration = Duration::from_secs(3);
 
+/// How long an engine must stay up before its next stop counts as a first one.
+/// It answers before its model is loaded, and a graphics driver can end it
+/// later, every time.
+const STABLE: Duration = Duration::from_secs(10 * 60);
+
+/// How often the size of mesh.log is looked at.
+const LOG_LOOK: Duration = Duration::from_secs(10 * 60);
+
 /// Before offering the engine a price it did not take again.
 const PRICE_RETRY: Duration = Duration::from_secs(30);
 /// Offers to an engine that has no payments plugin, as far as it says: one
@@ -105,6 +113,15 @@ fn restart_delay(n: u32) -> Duration {
         1 => Duration::from_secs(60),
         2 => Duration::from_secs(5 * 60),
         _ => Duration::from_secs(15 * 60),
+    }
+}
+
+/// The failures that still count once an engine has been `up` for that long.
+fn failures_in_a_row(failures: u32, up: Duration) -> u32 {
+    if up >= STABLE {
+        0
+    } else {
+        failures
     }
 }
 
@@ -209,7 +226,28 @@ fn stopped_text(code: &str, no_files: bool, wait: Duration) -> String {
 struct Ui {
     /// What the engine is doing right now, e.g. "Loading Qwen3.8-27B…".
     status: MenuItem,
-    _tray: TrayIcon,
+    tray: TrayIcon,
+    /// What the tray did not take, and when to offer it again.
+    unsaid: Option<(String, Instant)>,
+}
+
+impl Ui {
+    /// Windows refuses this for an icon it does not show. That happens at
+    /// sign-in, while its taskbar is still starting, and nothing else would
+    /// bring the icon back.
+    fn say(&mut self, tooltip: String) {
+        self.unsaid = match self.tray.set_tooltip(Some(&tooltip)) {
+            Ok(()) => None,
+            Err(_) => Some((tooltip, Instant::now() + POLL)),
+        };
+    }
+
+    fn say_again(&mut self) {
+        if let Some((tooltip, _)) = self.unsaid.take_if(|(_, at)| Instant::now() >= *at) {
+            let _ = self.tray.set_visible(true);
+            self.say(tooltip);
+        }
+    }
 }
 
 struct App {
@@ -228,8 +266,10 @@ struct App {
     started: Option<Instant>,
     stopping: Option<Instant>,
     restart_at: Option<Instant>,
-    /// Unexpected exits since the engine last came up; sets the next wait.
+    /// Unexpected exits since an engine last stayed up; sets the next wait.
     restarts: u32,
+    /// Since when this engine answers.
+    up_since: Option<Instant>,
     /// What is wrong with the engine.
     error: Option<String>,
     /// Why the last action did nothing. Gone with the next one; the engine is
@@ -238,6 +278,7 @@ struct App {
     /// Log length when the current run was started, so a fatal line from an
     /// earlier run is never quoted as this run's reason.
     log_mark: u64,
+    next_log_look: Instant,
     open_when_ready: Option<&'static str>,
     exit: bool,
     /// Started by the system at sign-in: nobody asked for a window.
@@ -424,6 +465,7 @@ impl App {
             stopping: None,
             restart_at: None,
             restarts: 0,
+            up_since: None,
             fetch_look: None,
             next_fetch: None,
             fetch_by: None,
@@ -438,6 +480,7 @@ impl App {
             price_retry: None,
             config_models: false,
             log_mark: 0,
+            next_log_look: Instant::now(),
             open_when_ready: None,
             exit: false,
             at_login: false,
@@ -471,7 +514,8 @@ impl App {
             .map_err(|e| e.to_string())?;
         self.ui = Some(Ui {
             status,
-            _tray: tray,
+            tray,
+            unsaid: None,
         });
         self.start();
         if !self.at_login {
@@ -493,6 +537,7 @@ impl App {
         self.available_models = available_models(limit);
         self.next_room = Instant::now() + ROOM_LOOK;
         self.error = None;
+        mesh_tray::startup_log::trim(&self.root);
         self.log_mark = std::fs::metadata(self.root.join("mesh.log"))
             .map(|m| m.len())
             .unwrap_or(0);
@@ -505,6 +550,7 @@ impl App {
         match self.spawn() {
             Ok(child) => {
                 self.child = Some(child);
+                self.up_since = None;
                 self.started = Some(Instant::now());
                 self.spawned_share = self.effective_share();
             }
@@ -521,6 +567,13 @@ impl App {
                 self.error = Some(retried(&e, wait));
             }
         }
+    }
+
+    /// The engine answers.
+    fn note_running(&mut self) {
+        self.started = None;
+        let up = self.up_since.get_or_insert_with(Instant::now).elapsed();
+        self.restarts = failures_in_a_row(self.restarts, up);
     }
 
     /// Keep trying, slower each time.
@@ -1057,8 +1110,7 @@ impl App {
                 eprintln!("The engine gave up on a model: {error}");
             }
             if self.snapshot.running {
-                self.started = None;
-                self.restarts = 0;
+                self.note_running();
                 if let Some(path) = self.open_when_ready.take() {
                     self.open(path);
                 }
@@ -1123,6 +1175,12 @@ impl App {
                     .into(),
             );
         }
+        if Instant::now() >= self.next_log_look {
+            self.next_log_look = Instant::now() + LOG_LOOK;
+            if mesh_tray::startup_log::trim(&self.root) {
+                self.log_mark = 0;
+            }
+        }
         // Changing items while the user has the menu open makes macOS close
         // it; cosmetic updates wait until it is closed.
         let menu_open = native::menu_open();
@@ -1133,13 +1191,13 @@ impl App {
         self.share_once_there_is_room(Self::pick);
         if !menu_open {
             let text = self.status_line();
-            if let Some(ui) = self
-                .ui
-                .as_ref()
-                .filter(|ui| ui.status.text() != menu_line(&text, self.error.is_some()))
-            {
-                ui.status.set_text(menu_line(&text, self.error.is_some()));
-                let _ = ui._tray.set_tooltip(Some(format!("Mesh · {text}")));
+            let line = menu_line(&text, self.error.is_some());
+            if let Some(ui) = &mut self.ui {
+                if ui.status.text() != line {
+                    ui.status.set_text(line);
+                    ui.say(format!("Mesh · {text}"));
+                }
+                ui.say_again();
             }
         }
         let target = self.pay_target();
@@ -1844,6 +1902,22 @@ mod transaction_tests {
         assert_eq!(restart_delay(1), Duration::from_secs(60));
         assert_eq!(restart_delay(2), Duration::from_secs(300));
         assert_eq!(restart_delay(9), Duration::from_secs(900));
+    }
+
+    /// An engine answers before its model is loaded. One that a driver ends
+    /// while it loads, every time, must not start again every few seconds.
+    #[test]
+    fn an_engine_that_came_up_and_stopped_again_waits_longer_each_time() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        for failures in 1..=3 {
+            app.up_since = None;
+            app.note_running();
+            app.retry_later();
+            assert_eq!(app.restarts, failures);
+        }
+        assert_eq!(failures_in_a_row(3, STABLE - POLL), 3);
+        assert_eq!(failures_in_a_row(3, STABLE), 0);
     }
 
     #[test]
