@@ -152,6 +152,39 @@ fn take_profile(root: &std::path::Path) -> Result<Option<std::fs::File>, String>
     }
 }
 
+/// Explorer lets people open a program inside a zip file, and then extracts
+/// that one file alone, to a temporary folder.
+fn opened_alone(exe: &std::path::Path) -> Result<(), String> {
+    if !cfg!(windows) || exe.with_file_name("mesh-panel.exe").is_file() {
+        return Ok(());
+    }
+    Err("The files that belong beside this program are missing. If you opened it inside a zip file, extract the whole file first, then open mesh-tray.exe in the new folder.".into())
+}
+
+/// Told to the app by its installer: make the Mesh that is open quit.
+const QUIT_ARG: &str = "--quit";
+
+/// Ask the Mesh that is open, if any, to quit, and wait until it has: Windows
+/// neither replaces nor removes programs that run.
+fn quit_open_mesh(root: &std::path::Path, patience: Duration) -> Result<(), String> {
+    // Held for as long as a tray runs, until its engine has stopped.
+    let open = || root.join("profile.lock").exists() && identity::lock_profile(root).is_err();
+    if !open() {
+        return Ok(());
+    }
+    mesh_tray::panel_ipc::send(root, "quit")?;
+    let deadline = Instant::now() + patience;
+    while open() {
+        if Instant::now() >= deadline {
+            return Err("Mesh is still open. Quit it from its icon, then try again.".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // The panel looks once a second whether the tray is gone.
+    std::thread::sleep(Duration::from_secs(2));
+    Ok(())
+}
+
 /// Whether the engine must be replaced: it was started to share (`shared`) and
 /// should not (`share`), the other way round, or with another model. A pause
 /// does not wait for a model that is still loading, which is when it slows a
@@ -1653,6 +1686,9 @@ fn main() {
         if args == [lifecycle::ENGINE_ARG] {
             return lifecycle::run_engine_process();
         }
+        if args == [QUIT_ARG] {
+            return quit_open_mesh(&settings::data_root()?, QUIT_PATIENCE);
+        }
         let at_login = args == [login::ARG];
         if !args.is_empty() && !at_login {
             return Err("Unsupported Mesh app arguments".into());
@@ -1672,6 +1708,7 @@ fn main() {
         mesh_tray::panel_ipc::take_commands(&root);
         // Process environment is configured before App creates any threads.
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        opened_alone(&exe)?;
         let exe_dir = exe.parent().ok_or("Cannot locate app executable")?;
         // macOS: inside the .app bundle. Windows: beside mesh-tray.exe.
         let runtimes = if cfg!(windows) {
@@ -1752,6 +1789,17 @@ mod transaction_tests {
             .as_deref()
             .unwrap()
             .contains("Trying again in 1 min"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_opened_inside_its_zip_file_says_so() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("mesh-tray.exe");
+        let error = opened_alone(&exe).unwrap_err();
+        assert!(error.contains("zip file"), "{error}");
+        std::fs::write(folder.path().join("mesh-panel.exe"), "").unwrap();
+        assert_eq!(opened_alone(&exe), Ok(()));
     }
 
     #[test]
@@ -2216,6 +2264,30 @@ mod transaction_tests {
         app.snapshot.node_state = "serving".into();
         app.fetch_again();
         assert_eq!(app.fetches, 0);
+    }
+
+    #[test]
+    fn the_installer_waits_for_the_open_mesh_to_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // Nothing open, and nothing created to find that out.
+        quit_open_mesh(&root, Duration::ZERO).unwrap();
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+
+        let lock = identity::lock_profile(&root).unwrap();
+        assert!(quit_open_mesh(&root, Duration::ZERO).is_err());
+        assert_eq!(mesh_tray::panel_ipc::take_commands(&root), ["quit"]);
+
+        let asked = root.clone();
+        let tray = std::thread::spawn(move || {
+            while mesh_tray::panel_ipc::take_commands(&asked) != ["quit"] {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(lock);
+        });
+        quit_open_mesh(&root, Duration::from_secs(20)).unwrap();
+        tray.join().unwrap();
+        assert!(identity::lock_profile(&root).is_ok());
     }
 
     #[test]

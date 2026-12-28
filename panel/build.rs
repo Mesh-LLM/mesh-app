@@ -1,9 +1,13 @@
-//! Gives the Windows panel its icon: GPUI puts resource 1 on the window.
+//! Gives the Windows panel its icon, name and version.
+#[cfg(windows)]
+const ASSETS: &str = "../assets";
+#[cfg(windows)]
+include!("../assets/windows_resource.rs");
+
 fn main() {
-    println!("cargo:rerun-if-changed=panel.rc");
+    println!("cargo:rerun-if-changed=../assets/windows_resource.rs");
     println!("cargo:rerun-if-changed=../assets/Mesh.ico");
+    println!("cargo:rerun-if-env-changed=MESH_APP_VERSION");
     #[cfg(windows)]
-    embed_resource::compile("panel.rc", embed_resource::NONE)
-        .manifest_optional()
-        .expect("panel icon resource");
+    embed("mesh-panel.exe");
 }
