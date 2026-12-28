@@ -61,20 +61,7 @@ impl ShareControl {
 
     /// Handle a `share:` click; returns the new rules to save, if any.
     pub fn click(&mut self, id: &str, current: &ShareRules) -> Option<ShareRules> {
-        let mut next = current.clone();
-        match id {
-            "share:yield" => next.yield_busy = !next.yield_busy,
-            "share:games" => next.yield_games = !next.yield_games,
-            "share:battery" => next.yield_battery = !next.yield_battery,
-            "share:away" => next.only_away = !next.only_away,
-            "share:hours" => next.hours_on = !next.hours_on,
-            // From the panel's inline controls: set the window directly.
-            _ if id.starts_with("share:hours=") => {
-                next.hours = share_rules::parse_hours(&id["share:hours=".len()..]).ok()?;
-                next.hours_on = true;
-            }
-            _ => return None,
-        }
+        let next = current.after(id)?;
         let _ = self.rules_tx.send(next.clone());
         Some(next)
     }

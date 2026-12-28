@@ -76,6 +76,9 @@ pub struct Spending {
     pub remaining_msat: u64,
 }
 
+/// What became of a change made while Mesh applies another.
+pub const BUSY: &str = "Not saved, Mesh is restarting. Try again in a moment.";
+
 /// Typed preference changes share the same queue as native menu actions.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub enum Action {

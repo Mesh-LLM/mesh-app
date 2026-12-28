@@ -28,14 +28,14 @@ impl Panel {
                 return;
             }
         }
-        self.error = panel_ipc::send_action(
+        let sent = panel_ipc::send_action(
             &self.root,
             &panel_ipc::Action::SetSpending {
                 enabled,
                 daily_limit_sats: limit,
             },
-        )
-        .err();
+        );
+        self.after_sending(sent, cx);
         cx.notify();
     }
 
@@ -46,14 +46,13 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Div {
         let st = self.state.clone();
-        if self.daily_limit.is_none() {
-            let value = st
-                .spending
-                .as_ref()
-                .and_then(|p| p.daily_limit_msat)
-                .map(|n| (n / 1000).to_string())
-                .unwrap_or_default();
+        // Filled again when the saved limit changes. An empty field that was
+        // drawn before Mesh answered would erase that limit.
+        let saved = st.spending.as_ref().and_then(|p| p.daily_limit_msat);
+        if self.daily_limit.is_none() || self.limit_shown != saved {
+            let value = saved.map(|n| (n / 1000).to_string()).unwrap_or_default();
             self.daily_limit = Some(cx.new(|cx| InputState::new(window, cx).default_value(value)));
+            self.limit_shown = saved;
         }
         let input = self.daily_limit.as_ref().expect("created above");
         let enabled = st.spending.as_ref().is_some_and(|p| p.enabled);
@@ -82,7 +81,7 @@ impl Panel {
                         Input::new(input)
                             .id("daily-limit")
                             .w(px(180.))
-                            .disabled(st.busy || st.spending_busy),
+                            .disabled(disabled),
                     )
                     .child(
                         action("save-limit", "Save limit")

@@ -916,6 +916,7 @@ impl App {
     fn change_preference(&mut self, action: mesh_tray::panel_ipc::Action) {
         use mesh_tray::panel_ipc::Action;
         if self.compute_view().1 {
+            self.action_error = Some(mesh_tray::panel_ipc::BUSY.into());
             return;
         }
         let mut next = self.app.clone();

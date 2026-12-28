@@ -63,7 +63,12 @@ impl App {
             }
             let Some(pasted) = native::prompt_card(
                 "Join a private Mesh",
-                "Paste the invite you were sent. This replaces your current Mesh selection and restarts Mesh. Your models and settings are kept.",
+                if cfg!(windows) {
+                    // No field there: see `native_portable::prompt_card`.
+                    "Mesh joins with the invite you copied. This replaces your current Mesh selection and restarts Mesh. Your models and settings are kept."
+                } else {
+                    "Paste the invite you were sent. This replaces your current Mesh selection and restarts Mesh. Your models and settings are kept."
+                },
                 "Join",
             ) else {
                 return Ok(());

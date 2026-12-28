@@ -95,6 +95,24 @@ impl ShareRules {
     pub fn any(&self) -> bool {
         self.hours_on || self.yield_busy || self.yield_games || self.yield_battery || self.only_away
     }
+
+    /// These rules after a `share:` click, if it is one.
+    pub fn after(&self, id: &str) -> Option<Self> {
+        let mut next = self.clone();
+        match id {
+            "share:yield" => next.yield_busy = !next.yield_busy,
+            "share:games" => next.yield_games = !next.yield_games,
+            "share:battery" => next.yield_battery = !next.yield_battery,
+            "share:away" => next.only_away = !next.only_away,
+            "share:hours" => next.hours_on = !next.hours_on,
+            // From the panel's inline controls: set the window directly.
+            _ => {
+                next.hours = parse_hours(id.strip_prefix("share:hours=")?).ok()?;
+                next.hours_on = true;
+            }
+        }
+        Some(next)
+    }
 }
 
 /// A daily window in minutes since local midnight; `end < start` wraps
