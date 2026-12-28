@@ -1,16 +1,20 @@
 //! Say why the runtime stopped, using its own last words.
 //!
 //! When startup fails there is no console to open, so the reason has to travel
-//! with the error the user is already looking at. The runtime writes one
-//! `"level":"fatal"` line before exiting; that line is the explanation. If there
-//! is no fatal line we fall back to the last thing written, which is better than
-//! sending the user to a log they then have to read themselves.
+//! with the error the user is already looking at. The runtime writes one line
+//! that starts with [`LAST_WORDS`] before exiting; that line is the explanation,
+//! like the `"level":"fatal"` one of a runtime in its own program. If there is
+//! neither we fall back to the last thing written, which is better than sending
+//! the user to a log they then have to read themselves.
 use std::io::Read;
 use std::path::Path;
 
 /// Bytes of log read from the end. Enough for a fatal line and its neighbours,
 /// small enough that a multi-megabyte log costs nothing to explain.
 const TAIL: u64 = 64 * 1024;
+
+/// What starts the line that a Mesh process ends with when it fails.
+pub const LAST_WORDS: &str = "Mesh: ";
 
 /// The runtime's own reason for stopping, if it left one.
 ///
@@ -39,13 +43,15 @@ fn tail(log: &Path, from: u64) -> Option<String> {
 
 fn reason_in(text: &str) -> Option<String> {
     let mut last_line = None;
+    let mut last_words = None;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         last_line = Some(line);
+        last_words = line.strip_prefix(LAST_WORDS).or(last_words);
         if let Some(message) = fatal_message(line) {
             return Some(message);
         }
     }
-    last_line.map(|line| line.trim().to_string())
+    last_words.or(last_line).map(|line| line.trim().to_string())
 }
 
 /// Pull the human message out of a fatal JSON log line. Returns `None` for any
@@ -119,6 +125,17 @@ mod tests {
         assert_eq!(
             reason_in("plain crash output\n\n").unwrap(),
             "plain crash output"
+        );
+    }
+
+    #[test]
+    fn reports_the_engines_last_words_not_what_the_app_wrote_after_them() {
+        let text = format!(
+            "Tray model: none\n{LAST_WORDS}failed to load native runtime library ggml-base.dll\nMesh exited (exit code: 1). Open Chat shows startup details.\n"
+        );
+        assert_eq!(
+            reason_in(&text).unwrap(),
+            "failed to load native runtime library ggml-base.dll"
         );
     }
 

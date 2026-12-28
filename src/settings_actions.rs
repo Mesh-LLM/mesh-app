@@ -101,6 +101,10 @@ impl App {
             let saved = if self.retire_private {
                 self.retire_private = false;
                 self.finish_private_reset(&next)
+            } else if next == self.settings {
+                // A plain restart, which nobody may be there to repeat: a file
+                // that is held for a moment must not leave Mesh off.
+                Ok(())
             } else {
                 next.save(&self.root)
             };
@@ -109,6 +113,8 @@ impl App {
                     self.settings = next;
                     self.snapshot = status::Snapshot::default();
                     self.error = None;
+                    // A new choice is not one more failure in a row.
+                    self.restarts = 0;
                     self.start();
                 }
                 Err(e) => {
@@ -148,7 +154,10 @@ impl App {
             self.queue_settings(settings::Settings::default());
             return;
         }
-        if let Err(error) = mesh_tray::private_reset::validate_default_profile() {
+        let ours = self.settings.console_port;
+        if let Err(error) = mesh_tray::private_reset::validate_default_profile()
+            .and_then(|_| mesh_tray::private_reset::ensure_no_other_runtime(ours))
+        {
             native::notice("Reset unavailable", &error);
             return;
         }
@@ -282,7 +291,10 @@ mod delayed_stop_tests {
         app.polling = true;
         let (engine, _stop, done) = Engine::fixture();
         app.child = Some(engine);
-        app.pending_settings = Some(settings::Settings::default());
+        app.pending_settings = Some(settings::Settings {
+            share_compute: false,
+            ..Default::default()
+        });
         app.stopping = Some(Instant::now() - Duration::from_secs(25));
         app.tick();
         assert!(app.stopping.is_some());

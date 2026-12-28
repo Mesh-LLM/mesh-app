@@ -36,6 +36,9 @@ pub struct EngineSpec {
     /// Tests only: no auto-join and no relays, so a run never touches a real mesh.
     #[serde(default)]
     pub isolated_network: bool,
+    /// Where to report the engine files being fetched, for the tray to show.
+    #[serde(default)]
+    pub download_progress: Option<PathBuf>,
 }
 
 /// SDK builder for the node the engine child runs. Serving mode loads and
@@ -186,6 +189,12 @@ impl Engine {
     }
 }
 
+/// How [`supervise`] reports an engine that exited when asked, with an error:
+/// gone for certain, though not cleanly.
+pub const STOPPED_WITH: &str = "Mesh engine stopped with";
+/// The same for one that exited before it was asked to.
+pub const EXITED: &str = "Mesh engine exited unexpectedly";
+
 /// Own the child until it exits. A requested stop closes stdin, then kills
 /// the child if it has not exited within [`STOP_GRACE`].
 fn supervise(
@@ -205,13 +214,11 @@ fn supervise(
                 return if status.success() {
                     Ok(())
                 } else {
-                    Err(format!("Mesh engine stopped with {status}; see mesh.log"))
+                    Err(format!("{STOPPED_WITH} {status}; see mesh.log"))
                 };
             }
             Ok(Some(status)) => {
-                return Err(format!(
-                    "Mesh engine exited unexpectedly ({status}); see mesh.log"
-                ));
+                return Err(format!("{EXITED} ({status}); see mesh.log"));
             }
             Ok(None) => {}
             Err(e) => return Err(e.to_string()),
@@ -261,6 +268,12 @@ pub fn run_engine_process() -> Result<(), String> {
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
     let spec: EngineSpec = serde_json::from_str(&line).map_err(|e| format!("engine spec: {e}"))?;
+    #[cfg(windows)]
+    crate::windows_console::attach_hidden();
+    #[cfg(windows)]
+    let mut tray = crate::windows_console::take_stdin().map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
+    let mut tray = std::io::stdin();
     let mut node = builder(
         &spec.settings,
         &spec.profile,
@@ -283,18 +296,24 @@ pub fn run_engine_process() -> Result<(), String> {
     std::thread::Builder::new()
         .name("engine-parent-watch".into())
         .spawn(move || {
-            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+            let _ = tray.read_to_end(&mut Vec::new());
             let _ = eof_tx.send(());
             // Cooperative stop gets a bounded grace period, then hard exit.
             std::thread::sleep(STOP_GRACE);
             std::process::exit(0);
         })
         .map_err(|e| e.to_string())?;
+    let start = async {
+        if spec.share_compute {
+            crate::engine_runtime::ensure(&spec.profile, spec.download_progress).await?;
+        }
+        node.start().await.map_err(|e| format!("{e:#}"))
+    };
     runtime.block_on(run_until_stop(
-        node.start(),
+        start,
         eof_rx,
         STOP_DURING_START,
-        |handle| async move { handle.stop().await },
+        |handle| async move { handle.stop().await.map_err(|e| format!("{e:#}")) },
     ))
 }
 

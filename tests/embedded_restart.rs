@@ -33,11 +33,31 @@ fn main() {
             std::process::exit(if result.is_ok() { 0 } else { 1 });
         }
     }
+    // Windows takes the home folder from the account, not from a variable, so
+    // the engine would write its node identity into the user's own profile.
+    if cfg!(windows)
+        && std::env::var_os("CI").is_none()
+        && std::env::var_os("MESH_TRAY_RESTART_REAL_PROFILE").is_none()
+    {
+        println!(
+            "embedded_restart: skipped, it would touch this account's ~/.mesh-llm \
+             (set MESH_TRAY_RESTART_REAL_PROFILE=1 to run it anyway)"
+        );
+        return;
+    }
     // Before starting any threads. No owner keystore exists in this fresh HOME,
     // so runtime owner resolution never enters the native Keychain load path.
     let home = tempfile::tempdir().unwrap();
     std::env::set_var("HOME", home.path());
+    #[cfg(windows)]
+    {
+        std::env::set_var("USERPROFILE", home.path());
+        std::env::set_var("MESH_LLM_NODE_KEY_PATH", home.path().join("node.key"));
+    }
     std::env::set_var("MESH_LLM_PLUGIN_DIR", home.path().join("plugins"));
+    std::env::set_var("MESH_LLM_RUNTIME_ROOT", home.path().join("runtime"));
+    // Reset looks there too, and would find a developer's own engine.
+    std::env::remove_var("XDG_RUNTIME_DIR");
     std::env::remove_var("MESH_LLM_OWNER_PASSPHRASE");
     std::env::remove_var("MESH_LLM_EPHEMERAL_KEY");
     let profile = home.path().join(".mesh-llm");
@@ -69,6 +89,7 @@ fn main() {
             model: model.clone(),
             share_compute: settings.share_compute,
             isolated_network: true,
+            download_progress: None,
         })
         .expect("start tray engine");
         assert_ne!(
@@ -97,6 +118,13 @@ fn main() {
         mesh_tray::payment_reset::disable(&client).expect("nothing to turn off without it");
         assert_eq!(std::fs::read(&wallet).unwrap(), wallet_pin);
         assert_eq!(std::fs::read(&seed).unwrap(), seed_fixture);
+        // An engine that only uses the mesh registers no runtime.
+        if settings.share_compute {
+            assert!(
+                mesh_tray::private_reset::ensure_no_runtime().is_err(),
+                "a sharing engine must block a reset"
+            );
+        }
         if model.is_some() {
             println!(
                 "embedded_restart: serving cycle {cycle} api={} console={}",
@@ -124,6 +152,7 @@ fn main() {
             }),
             "normal shutdown left a config snapshot"
         );
+        mesh_tray::private_reset::ensure_no_runtime().expect("a stopped engine allows a reset");
         mesh_tray::private_reset::retire(&profile, &home.path().join(".mesh-app")).unwrap();
         mesh_tray::private_reset::finish(&home.path().join(".mesh-app")).unwrap();
         assert_eq!(std::fs::read(&wallet).unwrap(), wallet_pin);

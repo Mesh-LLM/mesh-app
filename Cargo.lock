@@ -6650,7 +6650,6 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "image",
- "libc",
  "mesh-tray",
 ]
 
@@ -6660,6 +6659,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clipboard-win",
+ "ed25519-dalek",
  "fs2",
  "gtk",
  "libc",

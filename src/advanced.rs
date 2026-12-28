@@ -107,10 +107,13 @@ mod tests {
         assert!(taken.contains("already in use"), "{taken}");
         let kept = refusal(4242, ErrorKind::PermissionDenied);
         assert!(kept.contains("can't be used"), "{kept}");
-        // A port that was just closed is free again.
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
-        assert_eq!(port_refusal(port), None);
+        // A port that was just closed is free again. Another test may take it
+        // first, so one out of several is enough.
+        assert!((0..20).any(|_| {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = free.local_addr().unwrap().port();
+            drop(free);
+            port_refusal(port).is_none()
+        }));
     }
 }

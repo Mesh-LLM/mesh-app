@@ -152,9 +152,11 @@ A `private-reset-pending` marker is written before removal and retained until
 launcher defaults are saved. Startup refuses to run with that marker; Reset
 can resume retirement without a running engine. File-type errors fail closed.
 Custom node-key namespaces are not supported by
-Reset: the pinned SDK does not export its state-directory resolver. Windows Reset is unavailable because this engine does not hold runtime locks there. Reset also
-refuses a detected live runtime lock; users must keep other CLI/Buzz engines
-stopped during this shared-profile operation. There is no cross-application
+Reset: the pinned SDK does not export its state-directory resolver. Reset also
+refuses a detected live runtime lock. On Windows the engine takes no lock, so
+Reset checks instead whether its lock file is still open. An engine that only
+uses the mesh has no such file and is not detected: users must keep other
+CLI/Buzz engines stopped during this shared-profile operation. There is no cross-application
 profile transaction lock in the pinned SDK, so concurrent external startup is
 not supported.
 
@@ -169,6 +171,16 @@ seconds. Quit cancels it; intentional settings stops do not schedule it. Restart
 waits for the previous engine child to exit, so two engines never share the
 profile. Because the engine is a separate process, an engine
 abort does not take the tray down with it.
+
+## Another engine on this computer
+
+A node started from the command line, or as a service, uses the same profile and
+other ports. An engine that shares loads the profile's node key, so two would be
+one node to the Mesh. Before sharing, the tray asks each live engine for its
+node id and refuses to start next to one that has ours. It looks again every 15
+seconds, as it does for a port in use, so sharing resumes soon after the other
+has stopped. With sharing off the engine is a client with a throwaway key, and
+runs beside any other.
 
 ## Installed wallet providers
 
