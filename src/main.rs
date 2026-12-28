@@ -861,6 +861,16 @@ impl App {
         }
     }
 
+    /// The user wants this PC on while it shares, and it does. Or it will once
+    /// they are away, which it would sleep through.
+    fn stays_on(&self) -> bool {
+        let shares = self.snapshot.running && status::stage(&self.snapshot) == status::Stage::Ready;
+        self.settings.share_rules.stay_awake
+            && self.settings.share_compute
+            && self.child.is_some()
+            && (shares || self.share.waits_for_you_to_leave())
+    }
+
     fn pay_target(&self) -> Option<(u16, u32)> {
         let child = self.child.as_ref()?;
         (self.snapshot.running
@@ -1223,7 +1233,7 @@ impl App {
             self.polling = self.tx.send(self.settings.console_port).is_ok();
             self.next_poll = Instant::now() + POLL;
             let work = self.at_work();
-            self.awake.follow(work);
+            self.awake.follow(work, self.stays_on());
         }
     }
     /// The engine is coming up and no change waits to be applied.
@@ -2588,6 +2598,37 @@ mod transaction_tests {
         app.spawned_model = None;
         app.hold = Some(Hold::Memory);
         assert!(app.waiting().is_some() && app.at_work().is_none());
+    }
+
+    #[test]
+    fn a_pc_stays_on_while_it_shares_unless_the_user_says_no() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        let (engine, _stop, _done) = Engine::fixture();
+        app.child = Some(engine);
+        app.settings.share_compute = true;
+        app.snapshot.running = true;
+        app.snapshot.node_state = "serving".into();
+        app.share.say(Ok(()));
+        assert_eq!(
+            app.stays_on(),
+            mesh_tray::awake::SUPPORTED,
+            "from the start"
+        );
+        app.settings.share_rules.stay_awake = false;
+        assert!(!app.stays_on());
+        app.change_share_rules("share:awake");
+        assert!(app.stays_on());
+        app.settings.share_compute = false;
+        assert!(!app.stays_on());
+
+        app.settings.share_compute = true;
+        app.snapshot.node_state = "client".into();
+        assert!(!app.stays_on(), "it shares nothing");
+        app.share.say(Err("Paused: outside 10:00–15:00".into()));
+        assert!(!app.stays_on(), "it can sleep until then");
+        app.share.say(Err(mesh_tray::share_rules::IN_USE.into()));
+        assert!(app.stays_on(), "or it sleeps before it starts to share");
     }
 
     #[test]

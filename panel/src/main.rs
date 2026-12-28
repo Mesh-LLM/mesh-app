@@ -1016,6 +1016,26 @@ impl Render for Panel {
                     .on_click(cx.listener(|p, _, _, cx| p.act("share:yield", cx))),
                 )
             })
+            .when(mesh_tray::awake::SUPPORTED, |d| {
+                d.child(
+                    switch(
+                        "awake",
+                        format!("Keep {} on while it shares", mesh_tray::THIS_COMPUTER),
+                        rules.stay_awake,
+                    )
+                    .on_click(cx.listener(|p, _, _, cx| p.act("share:awake", cx))),
+                )
+            })
+            .when(rules.stay_awake, |d| {
+                d.child(muted(
+                    palette,
+                    if mesh_tray::presence::has_battery() {
+                        "The screen still turns off. On battery, it can sleep."
+                    } else {
+                        "The screen still turns off."
+                    },
+                ))
+            })
             .when_some(st.at_login, |d, on| {
                 d.child(
                     switch("login", "Start Mesh when you sign in", on)

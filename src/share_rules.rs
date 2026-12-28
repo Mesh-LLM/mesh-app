@@ -29,7 +29,13 @@ pub struct ShareRules {
     pub yield_battery: bool,
     /// Share only while nobody is using this computer.
     pub only_away: bool,
+    /// Keep this computer from going to sleep while it shares. On from the start
+    /// where that is possible: asleep, it shares nothing.
+    pub stay_awake: bool,
 }
+
+/// Why [`ShareRules::only_away`] pauses.
+pub const IN_USE: &str = "Paused: shares when you are away";
 
 impl Default for ShareRules {
     fn default() -> Self {
@@ -43,6 +49,7 @@ impl Default for ShareRules {
             yield_games: crate::gaming::SUPPORTED,
             yield_battery: crate::presence::SUPPORTED,
             only_away: false,
+            stay_awake: crate::awake::SUPPORTED,
         }
     }
 }
@@ -57,6 +64,7 @@ struct SavedRules {
     yield_games: bool,
     yield_battery: bool,
     only_away: bool,
+    stay_awake: bool,
     /// "Only when sunny", which older versions read from the weather.
     spare_power: bool,
 }
@@ -71,6 +79,7 @@ impl Default for SavedRules {
             yield_games: rules.yield_games,
             yield_battery: rules.yield_battery,
             only_away: rules.only_away,
+            stay_awake: rules.stay_awake,
             spare_power: false,
         }
     }
@@ -87,6 +96,7 @@ impl From<SavedRules> for ShareRules {
             yield_games: saved.yield_games,
             yield_battery: saved.yield_battery,
             only_away: saved.only_away,
+            stay_awake: saved.stay_awake,
         }
     }
 }
@@ -104,6 +114,7 @@ impl ShareRules {
             "share:games" => next.yield_games = !next.yield_games,
             "share:battery" => next.yield_battery = !next.yield_battery,
             "share:away" => next.only_away = !next.only_away,
+            "share:awake" => next.stay_awake = !next.stay_awake,
             "share:hours" => next.hours_on = !next.hours_on,
             // From the panel's inline controls: set the window directly.
             _ => {
@@ -197,7 +208,7 @@ pub fn evaluate(rules: &ShareRules, now: Readings) -> Result<(), String> {
         return Err(format!("Paused: {why}"));
     }
     if rules.only_away && now.in_use {
-        return Err("Paused: shares when you are away".into());
+        return Err(IN_USE.into());
     }
     if let Some(why) = now.pressure.filter(|_| rules.yield_busy) {
         return Err(format!("Paused: {} is busy ({why})", crate::THIS_COMPUTER));
@@ -368,6 +379,7 @@ mod tests {
             yield_games: !rules.yield_games,
             yield_battery: !rules.yield_battery,
             only_away: !rules.only_away,
+            stay_awake: !rules.stay_awake,
         };
         let saved = serde_json::to_string(&changed).unwrap();
         assert_eq!(serde_json::from_str::<ShareRules>(&saved).unwrap(), changed);
