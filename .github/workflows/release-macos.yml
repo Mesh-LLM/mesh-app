@@ -2,14 +2,20 @@ name: Release macOS
 
 # Alternative Mesh app distribution. Signing transforms upstream inputs;
 # original archive provenance is retained, runtime hashes are regenerated.
-# Packaging is on demand; publishing is explicitly opt-in.
+# Pushes to main publish automatically; manual dispatch is opt-in.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       publish:
         description: "Publish a release on this repository"
         type: boolean
         default: false
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -230,7 +236,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish release
-        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)
         env:
           APP_VERSION: ${{ steps.meta.outputs.app_version }}
         run: |
@@ -247,7 +253,7 @@ jobs:
             "artifacts/${{ steps.dist.outputs.base }}.dmg.sha256"
 
       - name: Refresh dev-latest sticky download
-        if: github.event_name == 'workflow_dispatch' && inputs.publish && !startsWith(github.ref, 'refs/tags/v')
+        if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && !startsWith(github.ref, 'refs/tags/v')
         env:
           APP_VERSION: ${{ steps.meta.outputs.app_version }}
         run: |
