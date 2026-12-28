@@ -1101,7 +1101,6 @@ mod transaction_tests {
     fn app(root: &std::path::Path) -> App {
         App::new(root.into(), settings::Settings::default())
     }
-    #[cfg(unix)]
     #[test]
     fn unexpected_exits_keep_retrying_slower_and_quit_cancels_it() {
         let root = tempfile::tempdir().unwrap();
@@ -1140,7 +1139,6 @@ mod transaction_tests {
         assert_eq!(restart_delay(9), Duration::from_secs(900));
     }
 
-    #[cfg(unix)]
     #[test]
     fn delayed_retry_reports_spawn_failure_without_starting_a_runtime() {
         let root = tempfile::tempdir().unwrap();
@@ -1158,7 +1156,6 @@ mod transaction_tests {
         assert!(app.child.is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn compute_toggle_stops_owned_engine_and_preserves_mesh_until_exit() {
         let root = tempfile::tempdir().unwrap();
@@ -1221,14 +1218,12 @@ mod transaction_tests {
         app.start();
         assert!(app.settings.joins().is_empty());
     }
-    #[cfg(unix)]
     fn exited_child() -> Engine {
         let (engine, _, finished) = Engine::fixture();
         finished.send(Ok(())).unwrap();
         engine
     }
 
-    #[cfg(unix)]
     #[test]
     fn child_exit_clears_startup_deadline_and_preserves_the_exit_error() {
         for startup_age in [Duration::ZERO, Duration::from_secs(181)] {
@@ -1253,7 +1248,6 @@ mod transaction_tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn expected_exit_does_not_report_an_expired_startup_deadline() {
         let root = tempfile::tempdir().unwrap();
@@ -1272,7 +1266,6 @@ mod transaction_tests {
         assert!(app.error.is_none());
     }
 
-    #[cfg(unix)]
     #[test]
     fn failed_save_after_exit_is_not_overwritten_by_the_old_startup_deadline() {
         let root = tempfile::tempdir().unwrap();
@@ -1307,7 +1300,6 @@ mod transaction_tests {
         assert_eq!(app.status_line(), "Mesh is still stopping…");
     }
 
-    #[cfg(unix)]
     #[test]
     fn slow_start_waits_for_keychain_without_stopping_or_erroring() {
         let root = tempfile::tempdir().unwrap();
@@ -1334,7 +1326,6 @@ mod transaction_tests {
         assert!(app.status_line().contains("keychain"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_choice_is_not_saved_until_the_owned_child_is_reaped_and_busy_actions_do_not_replace_it() {
         let root = tempfile::tempdir().unwrap();

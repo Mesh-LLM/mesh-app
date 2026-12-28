@@ -161,7 +161,6 @@ impl Engine {
         Ok(self.result.clone())
     }
 
-    #[cfg(unix)]
     #[doc(hidden)]
     pub fn fixture() -> (
         Self,
