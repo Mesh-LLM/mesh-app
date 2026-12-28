@@ -32,6 +32,8 @@ pub const FREE: Price = Price {
 pub struct Rung {
     pub label: &'static str,
     pub model: &'static str,
+    /// SHA-256 and size of its file at that revision, to follow the download.
+    pub file: (&'static str, u64),
     pub suggested: Price,
 }
 
@@ -42,6 +44,10 @@ pub const LADDER: [Rung; 3] = [
     Rung {
         label: "Inkling 2 Mini",
         model: crate::model_selection::LARGE,
+        file: (
+            "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3",
+            17_629_760_736,
+        ),
         suggested: Price {
             input_sats: 250,
             output_sats: 2000,
@@ -50,6 +56,10 @@ pub const LADDER: [Rung; 3] = [
     Rung {
         label: "Gemma 4 12B",
         model: crate::model_selection::GEMMA,
+        file: (
+            "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42",
+            7_121_861_440,
+        ),
         suggested: Price {
             input_sats: 125,
             output_sats: 375,
@@ -58,6 +68,10 @@ pub const LADDER: [Rung; 3] = [
     Rung {
         label: "Qwen3.5 4B",
         model: crate::model_selection::SMALL,
+        file: (
+            "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+            2_740_937_888,
+        ),
         suggested: Price {
             input_sats: 100,
             output_sats: 150,

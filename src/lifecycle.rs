@@ -60,6 +60,13 @@ pub fn builder(
         // Long: the engine may sit on a first-run keychain prompt. Killing it
         // there just brings the prompt back, so the tray waits instead.
         .startup_timeout(std::time::Duration::from_secs(1800));
+    // Without a port, engine 0.81.0 listens on 127.0.0.1 only on Windows, and the
+    // other computers of a home need IPv6 or a relay to reach it. 0 is any free
+    // port. Not needed once the SDK has mesh-llm#3546.
+    #[cfg(windows)]
+    {
+        builder = builder.bind_port(0);
+    }
     builder = if share_compute {
         let mut builder = builder.serve();
         if let Some(gb) = settings.memory_limit_gb {
@@ -269,7 +276,10 @@ pub fn run_engine_process() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let spec: EngineSpec = serde_json::from_str(&line).map_err(|e| format!("engine spec: {e}"))?;
     #[cfg(windows)]
-    crate::windows_console::attach_hidden();
+    {
+        crate::session_end::end_after_the_app();
+        crate::windows_console::attach_hidden();
+    }
     #[cfg(windows)]
     let mut tray = crate::windows_console::take_stdin().map_err(|e| e.to_string())?;
     #[cfg(not(windows))]
@@ -423,6 +433,7 @@ mod tests {
             assert!(cfg.admission.owner_required);
             assert!(cfg.admission.trusted_owners.is_empty());
             assert_eq!(cfg.admission.trust_policy, Some(TrustPolicy::RequireOwned));
+            assert_eq!(cfg.network.bind_port, cfg!(windows).then_some(0));
             assert_eq!(cfg.network.join_tokens.len(), usize::from(invite.is_some()));
             assert_eq!(
                 cfg.admission.mesh_requirements.min_node_version.is_some(),

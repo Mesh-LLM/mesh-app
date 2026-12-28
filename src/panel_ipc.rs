@@ -36,6 +36,9 @@ pub struct State {
     pub sharing: bool,
     pub busy: bool,
     pub share_status: String,
+    /// What keeps this computer's model from being shared, and what to do about
+    /// it. `None` once it is, or when it has none.
+    pub waiting: Option<String>,
     /// Name of the model being served, if any, whoever picked it.
     pub serving: Option<String>,
     /// Engine model id being served (for the agent setup prompt).

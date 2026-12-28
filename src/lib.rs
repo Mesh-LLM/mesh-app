@@ -13,12 +13,14 @@ pub mod advanced;
 pub mod agent_launch;
 pub mod agent_setup;
 pub mod app_config;
+pub mod awake;
 pub mod engine_runtime;
 pub mod fx;
 pub mod gaming;
 mod graphics;
 pub mod identity;
 pub mod login;
+pub mod model_fetch;
 mod model_hardware;
 pub mod model_selection;
 pub mod other_engine;
@@ -40,6 +42,8 @@ pub mod private_reset;
 
 pub mod lifecycle;
 pub mod payment_reset;
+#[cfg(windows)]
+pub mod session_end;
 pub mod wallet_setup;
 #[cfg(windows)]
 mod windows_console;

@@ -70,11 +70,21 @@ impl App {
             };
             let token = pasted.trim();
             settings::validate_invite(token)?;
+            let profile = settings::mesh_profile()?;
+            // A computer that was in this Mesh before comes back with the same
+            // invite, however old. The engine knows which one that is.
+            let known = self.settings.joins().iter().any(|saved| *saved == token)
+                || mesh_tray::private_reset::joined_before(&profile);
+            if !known && settings::expired(token, status::now_ms()) {
+                return Err(
+                    "This invite has expired: an invite works for 24 hours. Ask for a new one."
+                        .into(),
+                );
+            }
             // Explicit joining replaces the prior mesh selection. Ordinary
             // startup keeps the saved selection for membership restoration.
             let mut next = self.settings.clone();
             next.accept_seed(token)?;
-            let profile = settings::mesh_profile()?;
             mesh_tray::identity::establish(&profile)?;
             self.queue_settings(next);
             Ok::<(), String>(())

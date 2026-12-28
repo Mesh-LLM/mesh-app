@@ -301,11 +301,22 @@ fn headline(state: &State) -> (&'static str, String) {
     if state.stopped {
         return ("Not running", state.error.clone().unwrap_or_default());
     }
+    let refused = state.activity.and_then(|a| a.refused).map(|r| r.text());
     if !state.sharing {
-        return ("Not sharing", "Mesh uses models on other computers".into());
+        let line = if let Some(refused) = refused {
+            refused
+        } else if mesh_tray::status::alone(state.activity) {
+            mesh_tray::status::ALONE
+        } else {
+            "Mesh uses models on other computers"
+        };
+        return ("Not sharing", line.into());
     }
     if let Some(why) = state.share_status.strip_prefix("Paused: ") {
         return ("Paused", why.into());
+    }
+    if let Some(why) = &state.waiting {
+        return ("Not sharing yet", why.clone());
     }
     // The models offered are those this machine has room for, whatever is free
     // right now.
@@ -328,11 +339,11 @@ fn headline(state: &State) -> (&'static str, String) {
             )
         }
         (_, None) => ("Not sharing yet", "No model loaded yet".into()),
-        (Some(a), _) if a.completed > 0 => (
+        (Some(a), _) if refused.is_none() && a.completed > 0 => (
             "Sharing",
             format!("{} requests answered since launch", sats(a.completed)),
         ),
-        _ => ("Sharing", "Ready for requests".into()),
+        _ => ("Sharing", refused.unwrap_or("Ready for requests").into()),
     }
 }
 
@@ -1399,7 +1410,11 @@ mod tests {
             serving: Some("Gemma 4 12B".into()),
             ..Default::default()
         };
-        assert_eq!(headline(&state).0, "Not sharing");
+        let elsewhere = "Mesh uses models on other computers".into();
+        assert_eq!(headline(&state), ("Not sharing", elsewhere));
+        state.activity = Some(Default::default());
+        assert_eq!(headline(&state).1, mesh_tray::status::ALONE);
+        state.activity = None;
         state.sharing = true;
         state.share_status = "Sharing now".into();
         assert_eq!(headline(&state), ("Sharing", "Ready for requests".into()));
@@ -1409,6 +1424,10 @@ mod tests {
         };
         state.activity = Some(activity);
         assert_eq!(headline(&state).1, "1,200 requests answered since launch");
+        let refused = mesh_tray::status::Refused::Clock;
+        activity.refused = Some(refused);
+        state.activity = Some(activity);
+        assert_eq!(headline(&state), ("Sharing", refused.text().into()));
         activity.active = 2;
         activity.tps_tenths = Some(123);
         state.activity = Some(activity);
@@ -1451,6 +1470,12 @@ mod tests {
         let small = format!("No model fits {}", mesh_tray::THIS_COMPUTER);
         assert_eq!(headline(&state), ("Not sharing", small));
         // Its engine config can still name a model that fits.
+        state.waiting = Some("Loading Qwen3-0.6B…".into());
+        assert_eq!(
+            headline(&state),
+            ("Not sharing yet", "Loading Qwen3-0.6B…".into())
+        );
+        state.waiting = None;
         state.serving = Some("Qwen3 0.6B".into());
         assert_eq!(headline(&state).0, "Sharing");
         // Short of free memory just now, with nothing picked: not too small.

@@ -63,15 +63,35 @@ const IN_THE_WAY: Duration = Duration::from_secs(15);
 /// How often to look for another engine while ours shares.
 const OTHER_ENGINE_LOOK: Duration = Duration::from_secs(60);
 
+/// How often to see whether a model that could not be fetched now can be.
+const FETCH_LOOK: Duration = Duration::from_secs(15);
+
+/// When to try again without an answer: the engine can know a way that this app
+/// does not, such as a proxy that is only set in Windows.
+const FETCH_ANYWAY: Duration = Duration::from_secs(30 * 60);
+
+/// How often to look for memory or disk space again when a model waits for it.
+const ROOM_LOOK: Duration = Duration::from_secs(60);
+
 const PORT_TAKEN: &str = "is already in use. Existing service left unchanged.";
+const PORT_KEPT: &str = "can't be used on";
+
+/// Why the engine can't start with `port`, which gave `error` when opened.
+fn port_in_the_way(port: u16, error: std::io::ErrorKind) -> String {
+    if error == std::io::ErrorKind::AddrInUse {
+        format!("Port {port} {PORT_TAKEN}")
+    } else {
+        format!("Port {port} {PORT_KEPT} {}.", mesh_tray::THIS_COMPUTER)
+    }
+}
 
 /// What to do about `error`, when it is not this app that failed: something
 /// else on this computer is in the way, and it only has to leave.
 fn way_out(error: &str) -> Option<&'static str> {
-    if error.contains(mesh_tray::other_engine::REFUSED) {
-        Some("Nothing is wrong with the app. Mesh starts by itself once the other one has stopped.")
-    } else if error.contains(PORT_TAKEN) {
-        Some("Nothing is wrong with the app. Close the program that uses this port, or choose another port in Settings, under Advanced. Mesh starts by itself once the port is free.")
+    if error.contains(PORT_TAKEN) {
+        Some("Nothing is wrong with the app. Close the program that uses this port, or choose another port in Settings, under Advanced. It can be Mesh, open in another account of this computer. Mesh starts by itself once the port is free.")
+    } else if error.contains(PORT_KEPT) {
+        Some("Nothing is wrong with the app. The system keeps this port for something else. Choose another port in Settings, under Advanced.")
     } else {
         None
     }
@@ -198,6 +218,17 @@ struct App {
     /// Looks whether another engine shares as the same node, now and then.
     other_engine: Option<std::thread::JoinHandle<bool>>,
     next_look: Instant,
+    /// Looks whether the model that the engine could not get can be had now.
+    fetch_look: Option<std::thread::JoinHandle<bool>>,
+    next_fetch: Option<Instant>,
+    /// When to try to fetch it whatever that says.
+    fetch_by: Option<Instant>,
+    /// Starts in a row for that model; sets the next wait.
+    fetches: u32,
+    /// What keeps a model from being shared, and when to look again.
+    hold: Option<Hold>,
+    next_room: Instant,
+    awake: mesh_tray::awake::Awake,
     /// Model the running engine was started with.
     spawned_model: Option<String>,
     /// The running engine serves the models its own config declares.
@@ -266,6 +297,45 @@ fn show_file(path: Result<PathBuf, String>) {
     }
 }
 
+/// Why no model is shared for now, although sharing is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Hold {
+    Memory,
+    /// To download this model, and the GB to free first.
+    Disk(String, u64),
+    /// Another engine on this computer shares as the same node.
+    Elsewhere,
+}
+
+/// The model to share, or why there is none.
+type Picked = (Option<String>, Option<Hold>);
+
+impl Hold {
+    fn line(&self) -> String {
+        match self {
+            Self::Memory => {
+                let gb = mesh_tray::model_selection::FREE_FOR_A_MODEL;
+                format!("Waiting for {gb} GB of free memory")
+            }
+            Self::Disk(model, _) => {
+                let label = mesh_tray::app_config::label(model);
+                format!("Not enough disk space for {label}")
+            }
+            Self::Elsewhere => "Another Mesh shares already".into(),
+        }
+    }
+
+    fn hint(&self) -> String {
+        match self {
+            Self::Memory => "Close some programs.".into(),
+            Self::Disk(_, gb) => format!("Free {gb} GB more."),
+            Self::Elsewhere => {
+                "It was started outside this app. Stop it to share from here.".into()
+            }
+        }
+    }
+}
+
 impl App {
     fn new(root: PathBuf, settings: settings::Settings) -> Self {
         let (tx, jobs) = mpsc::channel();
@@ -313,6 +383,13 @@ impl App {
             stopping: None,
             restart_at: None,
             restarts: 0,
+            fetch_look: None,
+            next_fetch: None,
+            fetch_by: None,
+            hold: None,
+            next_room: Instant::now(),
+            awake: Default::default(),
+            fetches: 0,
             error: None,
             action_error: None,
             price_push: None,
@@ -372,6 +449,7 @@ impl App {
             .ok()
             .flatten();
         self.available_models = available_models(limit);
+        self.next_room = Instant::now() + ROOM_LOOK;
         self.error = None;
         self.log_mark = std::fs::metadata(self.root.join("mesh.log"))
             .map(|m| m.len())
@@ -413,8 +491,8 @@ impl App {
 
     fn spawn(&mut self) -> Result<Engine, String> {
         for port in [self.settings.console_port, self.settings.api_port] {
-            if mesh_tray::advanced::port_taken(port) {
-                return Err(format!("Port {port} {PORT_TAKEN}"));
+            if let Some(error) = mesh_tray::advanced::port_error(port) {
+                return Err(port_in_the_way(port, error));
             }
         }
         std::fs::create_dir_all(&self.root).map_err(|e| e.to_string())?;
@@ -440,27 +518,31 @@ impl App {
         // Their `[[models]]` wins: a `--model` flag would beat the file, so when
         // the file names models the tray passes none and stays out of the way.
         let configured_models = mesh_tray::runtime_config::config_declares_models(&profile);
-        let model = if !self.effective_share() || configured_models {
-            None
-        } else if let Some(chosen) = self.app.chosen_model(self.settings.memory_limit_gb) {
-            Some(chosen.to_string())
+        let (mut model, mut hold) = if !self.effective_share() || configured_models {
+            (None, None)
         } else {
-            mesh_tray::model_selection::local_model(self.settings.memory_limit_gb)?
+            self.pick()?
         };
-        self.spawned_model = model.clone();
-        self.config_models = configured_models;
-        // A private automatic no-fit must be client-only, not an empty serve
-        // list that can fall back to engine model selection. Explicit config wins.
-        let serve = self.effective_share()
-            && (configured_models
-                || model.is_some()
-                || matches!(self.settings.connection, settings::Connection::Automatic));
-        // Asked every 15 seconds for as long as the other engine runs, so before
-        // anything goes to mesh.log.
+        // With nothing to share, this machine only uses the mesh. The engine
+        // would not find a model by itself, and it does not start to share
+        // without files that are up to 900 MB to fetch.
+        let mut serve = self.effective_share() && (configured_models || model.is_some());
+        // So does it beside an engine that shares as the same node: ours then
+        // has a key of its own, and Chat goes on.
         if serve && mesh_tray::other_engine::shares_our_node(None) {
-            return Err(mesh_tray::other_engine::REFUSED.into());
+            eprintln!("Another engine shares as this node, ours does not share");
+            (serve, model, hold) = (false, None, Some(Hold::Elsewhere));
         }
         self.serves = serve;
+        if self.spawned_model != model {
+            // A new choice has not failed yet.
+            self.fetches = 0;
+            self.next_fetch = None;
+            self.fetch_by = None;
+        }
+        self.spawned_model = model.clone();
+        self.hold = hold;
+        self.config_models = configured_models;
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -489,16 +571,15 @@ impl App {
             }
             .map_err(|e| e.to_string())?;
         }
-        if self.effective_share() {
+        if serve {
             use std::io::Write;
             match model.as_deref() {
                 Some(model) => writeln!(&log, "Tray selected model: {model}"),
-                None if configured_models => writeln!(
+                None => writeln!(
                     &log,
                     "Tray model: none, {} declares its own models",
                     profile.join("config.toml").display()
                 ),
-                None => Ok(()),
             }
             .map_err(|e| e.to_string())?;
         }
@@ -596,16 +677,12 @@ impl App {
             {
                 return line;
             }
-            // A first launch can sit on the macOS keychain prompt; say so
-            // instead of failing, since killing the engine re-prompts.
-            if cfg!(target_os = "macos")
-                && self
-                    .started
-                    .is_some_and(|at| at.elapsed() > Duration::from_secs(15))
-            {
-                return "Starting… allow keychain access if asked".into();
-            }
-            return status::STARTING.into();
+            let joining = !self.settings.joins().is_empty();
+            let since = self.started.map(|at| at.elapsed()).unwrap_or_default();
+            return status::starting(joining, since, cfg!(target_os = "macos")).into();
+        }
+        if let Some(line) = self.waiting() {
+            return line;
         }
         // Engine ids can be content hashes; show the ladder name instead.
         let mut text = status::describe(&self.snapshot);
@@ -620,6 +697,74 @@ impl App {
             }
         }
         text
+    }
+
+    /// What keeps the model that the engine was started to share from being
+    /// shared.
+    fn waiting(&self) -> Option<String> {
+        let engine = &self.snapshot;
+        if let Some(hold) = self.hold.as_ref().filter(|_| engine.running) {
+            return Some(hold.line());
+        }
+        let ours = self.spawned_model.is_some() || self.config_models && self.serves;
+        if !engine.running || engine.by_hand || !ours {
+            return None;
+        }
+        let fetching = status::stage(engine) == status::Stage::Fetching;
+        match self.spawned_model.as_deref() {
+            Some(model) => {
+                let progress = fetching
+                    .then(|| mesh_tray::model_fetch::progress(model))
+                    .flatten();
+                let label = mesh_tray::app_config::label(model);
+                status::waiting(engine, label, progress.as_deref())
+            }
+            None => status::waiting(engine, "your model", None),
+        }
+    }
+
+    /// The same for the panel, which has room to say what to do.
+    fn waiting_and_hint(&self) -> Option<String> {
+        use status::Stage;
+        let line = self.waiting()?;
+        if let Some(hold) = &self.hold {
+            let hint = hold.hint();
+            return Some(format!("{line}. {hint} Mesh looks again every minute."));
+        }
+        let hint = match (status::stage(&self.snapshot), &self.spawned_model) {
+            (Stage::NotFetched, Some(_)) => {
+                "Check your connection and disk space. Mesh keeps trying."
+            }
+            (Stage::NotLoaded, Some(_)) => {
+                "Another program may use the memory it needs. Mesh keeps trying, or choose another model."
+            }
+            (Stage::NotFetched | Stage::NotLoaded, None) => {
+                "Check it in the engine config, then turn sharing off and on."
+            }
+            _ => return Some(line),
+        };
+        Some(format!("{line}. {hint}"))
+    }
+
+    /// What this PC should not fall asleep in, and how far it is.
+    fn at_work(&self) -> Option<String> {
+        use status::Stage;
+        self.child.as_ref()?;
+        let engine = &self.snapshot;
+        if !engine.running {
+            return mesh_tray::engine_runtime::status(&self.root);
+        }
+        if let Some(a) = engine.activity.filter(|a| a.active > 0) {
+            let now = (a.active, a.completed, a.output_tokens);
+            return Some(format!("answering {now:?}"));
+        }
+        let work = self.waiting().filter(|_| self.hold.is_none())?;
+        match status::stage(engine) {
+            // The line is too coarse: 1% of a large model can take long.
+            Stage::Fetching => Some(format!("{work} {}", mesh_tray::model_fetch::coming_in())),
+            Stage::Loading => Some(work),
+            _ => None,
+        }
     }
 
     fn pay_target(&self) -> Option<(u16, u32)> {
@@ -772,16 +917,14 @@ impl App {
     /// What the panel shows; written only when it changes.
     fn publish_state(&mut self) {
         let (sharing, busy) = self.compute_view();
+        let ready = self.snapshot.running && status::stage(&self.snapshot) == status::Stage::Ready;
         let model = self
             .spawned_model
             .as_deref()
-            .filter(|_| self.snapshot.running && !self.snapshot.serving_models.is_empty())
+            .filter(|_| ready)
             .map(|m| mesh_tray::app_config::label(m).to_string())
             .or_else(|| status::served_name(&self.snapshot));
-        let model_id = self
-            .spawned_model
-            .clone()
-            .filter(|_| self.snapshot.running && !self.snapshot.serving_models.is_empty());
+        let model_id = self.spawned_model.clone().filter(|_| ready);
         let state = mesh_tray::panel_ipc::State {
             model_id,
             goose_available: mesh_tray::agent_launch::find_agent("goose").is_some(),
@@ -805,6 +948,7 @@ impl App {
             sharing,
             busy,
             share_status: self.share.status_text(&self.settings.share_rules, sharing),
+            waiting: self.waiting_and_hint(),
             serving: model,
             public: settings::payments_visible(&self.settings.connection),
             balance_sats: self.pay.balance().map(|m| m / 1000),
@@ -839,6 +983,7 @@ impl App {
         }
         while let Ok(snapshot) = self.rx.try_recv() {
             self.polling = false;
+            let known = self.snapshot.model_error.take();
             // A listener is not permission to adopt or display an unrelated instance.
             self.snapshot = if self
                 .child
@@ -849,6 +994,10 @@ impl App {
             } else {
                 status::Snapshot::default()
             };
+            let error = self.snapshot.model_error.as_deref();
+            if let Some(error) = error.filter(|e| known.as_deref() != Some(*e)) {
+                eprintln!("The engine gave up on a model: {error}");
+            }
             if self.snapshot.running {
                 self.started = None;
                 self.restarts = 0;
@@ -920,8 +1069,10 @@ impl App {
         // it; cosmetic updates wait until it is closed.
         let menu_open = native::menu_open();
         self.share.tick();
-        self.follow_share_rules();
+        self.follow_share_rules(Self::pick);
         self.give_way();
+        self.fetch_again();
+        self.share_once_there_is_room(Self::pick);
         if !menu_open {
             let text = self.status_line();
             if let Some(ui) = self
@@ -954,6 +1105,8 @@ impl App {
         if !self.polling && Instant::now() >= self.next_poll {
             self.polling = self.tx.send(self.settings.console_port).is_ok();
             self.next_poll = Instant::now() + POLL;
+            let work = self.at_work();
+            self.awake.follow(work);
         }
     }
     /// The engine is coming up and no change waits to be applied.
@@ -1045,37 +1198,67 @@ impl App {
         self.settings.share_compute && self.share.allows()
     }
 
+    /// Whether this machine waits for no answer from the mesh.
+    fn idle(&self) -> bool {
+        self.snapshot.activity.unwrap_or_default().active == 0
+    }
+
     /// Restart the engine when a rule flips whether it should serve.
-    fn follow_share_rules(&mut self) {
+    fn follow_share_rules(&mut self, pick: impl FnOnce(&Self) -> Result<Picked, String>) {
         let settled = self.child.is_some()
             && self.stopping.is_none()
             && self.pending_settings.is_none()
             && !self.resetting;
+        let share = self.effective_share();
+        let starting = self.started.is_some();
+        if settled && self.spawned_share && !share && !self.serves {
+            // It shares nothing: a pause changes nothing for it.
+            self.spawned_share = false;
+            self.hold = None;
+            return;
+        }
+        if settled && !self.spawned_share && share && !starting {
+            if !self.idle() {
+                return;
+            }
+            // Nor does the end of a pause, where no model fits.
+            if let (false, Ok((None, hold))) = (self.config_models, pick(self)) {
+                self.spawned_share = true;
+                self.hold = hold;
+                return;
+            }
+        }
         let chosen = self.app.chosen_model(self.settings.memory_limit_gb);
         // The engine config wins over the panel's choice, so a difference there
         // is not a change to apply: restarting would find it again, forever.
+        let current = match &self.hold {
+            Some(Hold::Disk(model, _)) => Some(model.as_str()),
+            _ => self.spawned_model.as_deref(),
+        };
         let model_changed = self.spawned_share
             && !self.config_models
+            && self.hold != Some(Hold::Elsewhere)
             && chosen.is_some()
-            && chosen != self.spawned_model.as_deref();
-        let share = self.effective_share();
-        let starting = self.started.is_some();
+            && chosen != current;
         if settled && out_of_step(self.spawned_share, share, model_changed, starting) {
             self.queue_settings(self.settings.clone());
         }
     }
 
     /// Another engine can start as the same node while ours runs, or both can at
-    /// sign-in, before either could see the other. Ours leaves: `start` then
-    /// waits until the other one has stopped.
+    /// sign-in, before either could see the other. Ours stops sharing, until the
+    /// other one has stopped.
     fn give_way(&mut self) {
+        let gave = self.hold == Some(Hold::Elsewhere);
         if let Some(look) = self.other_engine.take_if(|look| look.is_finished()) {
-            if look.join().unwrap_or(false) && self.serves && self.child.is_some() {
-                eprintln!("Another engine shares as this node, ours stops");
+            let found = look.join().unwrap_or(gave);
+            let changed = (found && self.serves) || (!found && gave && self.idle());
+            if changed && self.settled() {
+                eprintln!("Another engine shares as this node: {found}");
                 self.queue_settings(self.settings.clone());
             }
         } else if self.other_engine.is_none()
-            && self.serves
+            && (self.serves || gave)
             && self.snapshot.running
             && self.next_look <= Instant::now()
         {
@@ -1085,6 +1268,110 @@ impl App {
                 mesh_tray::other_engine::shares_our_node(Some(ours))
             }));
         }
+    }
+
+    /// Whether the engine runs and nothing is about to replace it.
+    fn settled(&self) -> bool {
+        self.snapshot.running
+            && self.child.is_some()
+            && self.stopping.is_none()
+            && self.pending_settings.is_none()
+            && !self.resetting
+    }
+
+    /// The model to share, or what this PC has too little of right now for one.
+    /// Neither when it is too small for any.
+    fn pick(&self) -> Result<Picked, String> {
+        let limit = self.settings.memory_limit_gb;
+        let model = match self.app.chosen_model(limit) {
+            Some(chosen) => Some(chosen.to_string()),
+            None => mesh_tray::model_selection::local_model(limit)?,
+        };
+        let Some(model) = model else {
+            let short = !self.available_models.is_empty();
+            return Ok((None, short.then_some(Hold::Memory)));
+        };
+        Ok(match mesh_tray::model_fetch::missing_space(&model) {
+            Some(gb) => (None, Some(Hold::Disk(model, gb))),
+            None => (Some(model), None),
+        })
+    }
+
+    /// Start the engine again once there is room for a model, when that does not
+    /// interrupt an answer.
+    fn share_once_there_is_room(&mut self, pick: impl FnOnce(&Self) -> Result<Picked, String>) {
+        let waits = matches!(self.hold, Some(Hold::Memory | Hold::Disk(..)));
+        if !self.settled() || !waits || self.next_room > Instant::now() {
+            return;
+        }
+        self.next_room = Instant::now() + ROOM_LOOK;
+        match pick(self) {
+            Ok((None, hold)) => self.hold = hold,
+            Ok(_) if self.idle() => {
+                eprintln!("There is room for a model now, starting to share");
+                self.queue_settings(self.settings.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// The engine gives up on its model when Hugging Face does not answer, as at
+    /// a sign-in before the network is up. Start it again when there is an
+    /// answer, and when that does not interrupt one of ours.
+    fn fetch_again(&mut self) {
+        // One status that did not come says nothing about the model.
+        if !self.settled() {
+            return;
+        }
+        use status::Stage;
+        let stage = status::stage(&self.snapshot);
+        // Not while it is being fetched or loaded: that may fail again.
+        if stage == Stage::Ready {
+            self.fetches = 0;
+        }
+        let failed = matches!(stage, Stage::NotFetched | Stage::NotLoaded);
+        if self.spawned_model.is_none() || !failed {
+            self.next_fetch = None;
+            self.fetch_by = None;
+            return;
+        }
+        if stage == Stage::NotLoaded {
+            // Another program may hold the memory it needs, for now.
+            let wait = restart_delay(self.fetches + 1);
+            let at = *self.next_fetch.get_or_insert(Instant::now() + wait);
+            if at <= Instant::now() && self.idle() {
+                eprintln!("Trying to load the model again");
+                self.start_model_again();
+            }
+            return;
+        }
+        let answers = self
+            .fetch_look
+            .take_if(|look| look.is_finished())
+            .is_some_and(|look| look.join().unwrap_or(false));
+        let now = Instant::now();
+        let anyway = now >= *self.fetch_by.get_or_insert(now + FETCH_ANYWAY);
+        if (answers || anyway) && self.idle() {
+            eprintln!("Trying to get the model again, Hugging Face answers: {answers}");
+            self.start_model_again();
+            return;
+        }
+        let wait = match self.fetches {
+            0 => Duration::ZERO,
+            n => restart_delay(n),
+        };
+        let at = *self.next_fetch.get_or_insert(Instant::now() + wait);
+        if self.fetch_look.is_none() && at <= Instant::now() {
+            self.next_fetch = Some(Instant::now() + FETCH_LOOK);
+            self.fetch_look = Some(std::thread::spawn(mesh_tray::model_fetch::reachable));
+        }
+    }
+
+    fn start_model_again(&mut self) {
+        self.fetches += 1;
+        self.next_fetch = None;
+        self.fetch_by = None;
+        self.queue_settings(self.settings.clone());
     }
 
     /// Rules are launcher state only; saving them never restarts by itself.
@@ -1145,6 +1432,10 @@ mod desktop {
         fn new_events(&mut self, event_loop: &ActiveEventLoop, _: winit::event::StartCause) {
             if self.ui.is_none() {
                 return;
+            }
+            #[cfg(windows)]
+            if mesh_tray::session_end::ending() && !self.quitting() {
+                self.quit();
             }
             self.tick();
             if self.exit {
@@ -1395,6 +1686,8 @@ fn main() {
         let settings = settings::Settings::load(&root)?;
         let mut app = App::new(root, settings);
         app.at_login = at_login;
+        #[cfg(windows)]
+        mesh_tray::session_end::watch();
         desktop::run(app)
     })();
     if let Err(error) = result {
@@ -1501,11 +1794,19 @@ mod transaction_tests {
 
     #[test]
     fn only_what_is_in_the_way_is_looked_at_again_soon_and_has_its_own_advice() {
-        let refused = retried(mesh_tray::other_engine::REFUSED, IN_THE_WAY);
-        assert!(refused.ends_with("here. Trying again in a few seconds."));
-        assert!(way_out(&refused).unwrap().contains("the other one"));
-        let taken = retried(&format!("Port 3232 {PORT_TAKEN}"), IN_THE_WAY);
-        assert!(way_out(&taken).unwrap().contains("another port"));
+        let taken = port_in_the_way(3232, std::io::ErrorKind::AddrInUse);
+        let taken = retried(&taken, IN_THE_WAY);
+        assert!(taken.ends_with("unchanged. Trying again in a few seconds."));
+        let taken = way_out(&taken).unwrap();
+        assert!(taken.contains("another port") && taken.contains("Close the program"));
+        // Nothing to close when Windows itself keeps the port.
+        let kept = port_in_the_way(3232, std::io::ErrorKind::PermissionDenied);
+        assert!(
+            kept.starts_with("Port 3232 can't be used on this "),
+            "{kept}"
+        );
+        let kept = way_out(&retried(&kept, IN_THE_WAY)).unwrap();
+        assert!(kept.contains("another port") && !kept.contains("Close"));
         assert_eq!(way_out("Mesh exited (exit code: 1)."), None);
         assert_eq!(way_out(mesh_tray::engine_runtime::FAILED), None);
     }
@@ -1821,6 +2122,7 @@ mod transaction_tests {
         let mut app = app(root.path());
         let (engine, mut stop, _done) = Engine::fixture();
         app.child = Some(engine);
+        app.snapshot.running = true;
         for (found, serves) in [(false, true), (true, false)] {
             app.serves = serves;
             app.other_engine = look(found);
@@ -1831,7 +2133,89 @@ mod transaction_tests {
         app.other_engine = look(true);
         app.give_way();
         assert_eq!(stop.try_recv(), Ok(()));
-        assert!(!app.quitting(), "it waits for the other one to stop");
+        assert!(!app.quitting(), "it goes on as a client");
+
+        // It shares again once the other one has stopped, but not in the middle
+        // of an answer.
+        let (engine, mut stop, _done) = Engine::fixture();
+        app.child = Some(engine);
+        app.pending_settings = None;
+        app.stopping = None;
+        app.serves = false;
+        app.hold = Some(Hold::Elsewhere);
+        assert_eq!(app.status_line(), "Another Mesh shares already");
+        app.share_once_there_is_room(|_| unreachable!("room is not what it waits for"));
+        for (found, active) in [(true, 0), (false, 1), (false, 0)] {
+            app.snapshot.activity = Some(status::Activity {
+                active,
+                ..Default::default()
+            });
+            app.other_engine = look(found);
+            app.give_way();
+            assert_eq!(stop.try_recv().is_ok(), !found && active == 0);
+        }
+    }
+
+    #[test]
+    fn a_pause_leaves_an_engine_that_shares_nothing_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        let (engine, _stop, _done) = Engine::fixture();
+        app.child = Some(engine);
+        app.spawned_share = true;
+        app.hold = Some(Hold::Memory);
+        app.settings.share_compute = false;
+        app.follow_share_rules(|_| unreachable!("it is paused"));
+        assert!(!app.spawned_share && app.hold.is_none());
+
+        // No model fits once the pause is over: the same client goes on.
+        app.settings.share_compute = true;
+        app.follow_share_rules(|_| Ok((None, Some(Hold::Memory))));
+        assert!(app.spawned_share && app.hold == Some(Hold::Memory));
+        assert!(app.pending_settings.is_none());
+
+        // One fits: not in the middle of an answer.
+        app.spawned_share = false;
+        for active in [1, 0] {
+            app.snapshot.activity = Some(status::Activity {
+                active,
+                ..Default::default()
+            });
+            app.follow_share_rules(|_| Ok((Some("a model".into()), None)));
+            assert_eq!(app.pending_settings.is_some(), active == 0);
+        }
+    }
+
+    #[test]
+    fn a_model_that_did_not_load_is_tried_again_ever_slower() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        let (engine, _stop, _done) = Engine::fixture();
+        app.child = Some(engine);
+        app.spawned_model = Some(mesh_tray::model_selection::SMALL.into());
+        app.snapshot.running = true;
+        app.snapshot.node_state = "standby".into();
+        app.snapshot.serving_models = vec!["m".into()];
+        app.snapshot.model_error = Some("out of memory".into());
+        for tries in 0..3 {
+            app.fetch_again();
+            assert!(app.pending_settings.is_none(), "not at once");
+            let wait = app.next_fetch.unwrap() - Instant::now();
+            assert!(wait > restart_delay(tries) && wait <= restart_delay(tries + 1));
+            app.next_fetch = Some(Instant::now());
+            app.fetch_again();
+            assert!(app.pending_settings.take().is_some());
+            app.stopping = None;
+            // It loads again before it can fail again.
+            app.snapshot.model_error = None;
+            app.fetch_again();
+            assert_eq!(app.fetches, tries + 1);
+            app.snapshot.model_error = Some("out of memory".into());
+        }
+        app.snapshot.model_error = None;
+        app.snapshot.node_state = "serving".into();
+        app.fetch_again();
+        assert_eq!(app.fetches, 0);
     }
 
     #[test]
@@ -1849,10 +2233,11 @@ mod transaction_tests {
         app.child = Some(engine);
         app.started = Some(Instant::now());
         app.spawned_share = true;
+        app.serves = true;
         app.spawned_model = None;
         // As a rule that says stop does, through `effective_share`.
         app.settings.share_compute = false;
-        app.follow_share_rules();
+        app.follow_share_rules(App::pick);
         assert!(app.stopping.is_some() && app.pending_settings.is_some());
     }
 
@@ -1867,7 +2252,7 @@ mod transaction_tests {
             app.spawned_model = None;
             app.config_models = config_models;
             app.app.model = Some(mesh_tray::model_selection::SMALL.into());
-            app.follow_share_rules();
+            app.follow_share_rules(App::pick);
             // The choice only counts where that model fits.
             let differs = app.app.chosen_model(None).is_some();
             assert_eq!(app.pending_settings.is_some(), differs && !config_models);
@@ -1909,6 +2294,168 @@ mod transaction_tests {
         app.retire_private = true;
         app.tick();
         assert!(app.error.as_deref().unwrap().contains("not verified"));
+    }
+
+    #[test]
+    fn a_model_that_could_not_be_fetched_is_tried_again_once_it_can_be() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        let (engine, _stop, _done) = Engine::fixture();
+        app.child = Some(engine);
+        app.spawned_model = Some(mesh_tray::model_selection::SMALL.into());
+        app.snapshot.running = true;
+        app.snapshot.node_state = "standby".into();
+        assert!(app.status_line().starts_with("Getting Qwen3.5 4B"));
+        app.fetch_again();
+        assert!(app.next_fetch.is_none(), "it is being fetched");
+
+        app.snapshot.model_error = Some("Fetch Hugging Face repo".into());
+        assert_eq!(app.status_line(), "Could not get Qwen3.5 4B");
+        let hint = app.waiting_and_hint().unwrap();
+        assert!(hint.ends_with("Mesh keeps trying."), "{hint}");
+        let answers = |yes| {
+            let look = std::thread::spawn(move || yes);
+            while !look.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Some(look)
+        };
+        // Without an answer the engine is left alone, and so is it while it
+        // works for someone.
+        for (yes, active) in [(false, 0), (true, 1)] {
+            app.next_fetch = Some(Instant::now() + FETCH_LOOK);
+            app.fetch_look = answers(yes);
+            app.snapshot.activity = Some(status::Activity {
+                active,
+                ..Default::default()
+            });
+            app.fetch_again();
+            assert!(app.pending_settings.is_none());
+            assert!(app.fetch_look.is_none(), "asked again later");
+        }
+        // Nor does a status that did not come once start the wait again.
+        let next = app.next_fetch;
+        app.snapshot.running = false;
+        app.fetch_again();
+        app.snapshot.running = true;
+        assert!(next.is_some() && app.next_fetch == next);
+        app.snapshot.activity = None;
+        app.fetch_look = answers(true);
+        app.fetch_again();
+        assert!(app.pending_settings.is_some());
+
+        // This app may be wrong about it, so not for ever.
+        app.pending_settings = None;
+        app.stopping = None;
+        app.fetches = 0;
+        app.fetch_by = Some(Instant::now());
+        app.fetch_again();
+        assert!(app.pending_settings.is_some());
+
+        // It failed all the same, as with a full disk: slower each time.
+        app.pending_settings = None;
+        app.stopping = None;
+        app.fetch_again();
+        assert!(app.fetch_look.is_none());
+        let wait = app.next_fetch.unwrap() - Instant::now();
+        assert!(wait > FETCH_LOOK && wait <= restart_delay(1));
+        app.snapshot.node_state = "serving".into();
+        app.fetch_again();
+        assert_eq!((app.fetches, app.next_fetch), (0, None));
+    }
+
+    #[test]
+    fn this_pc_stays_awake_for_a_download_and_an_answer_only() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        let (engine, _stop, _done) = Engine::fixture();
+        app.child = Some(engine);
+        app.spawned_share = true;
+        assert_eq!(app.at_work(), None);
+        let files = mesh_tray::engine_runtime::progress_file(root.path());
+        std::fs::write(&files, r#"{"runtime":"cuda","percent":7}"#).unwrap();
+        assert_eq!(app.at_work().unwrap(), "Getting NVIDIA support, 7%");
+
+        app.snapshot.running = true;
+        app.snapshot.node_state = "standby".into();
+        app.spawned_model = Some(mesh_tray::model_selection::SMALL.into());
+        assert!(app.at_work().unwrap().starts_with("Getting Qwen3.5 4B"));
+        app.snapshot.by_hand = true;
+        assert_eq!(app.at_work(), None, "unloaded by hand");
+        assert_eq!(app.waiting(), None);
+        app.snapshot.by_hand = false;
+        app.snapshot.serving_models = vec!["m".into()];
+        assert_eq!(app.at_work().unwrap(), "Loading Qwen3.5 4B…");
+        app.snapshot.model_error = Some("out of memory".into());
+        assert_eq!(app.at_work(), None, "it gave up");
+
+        app.snapshot.model_error = None;
+        app.snapshot.node_state = "serving".into();
+        assert_eq!(app.at_work(), None, "nobody asks for anything");
+        app.snapshot.activity = Some(status::Activity {
+            active: 1,
+            ..Default::default()
+        });
+        assert!(app.at_work().is_some());
+
+        app.snapshot = status::Snapshot {
+            running: true,
+            ..Default::default()
+        };
+        app.spawned_model = None;
+        app.hold = Some(Hold::Memory);
+        assert!(app.waiting().is_some() && app.at_work().is_none());
+    }
+
+    #[test]
+    fn a_model_waits_for_memory_and_disk_space() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        let (engine, _stop, _done) = Engine::fixture();
+        app.child = Some(engine);
+        app.snapshot.running = true;
+        app.snapshot.node_state = "client".into();
+        app.spawned_share = true;
+        app.spawned_model = None;
+
+        assert_eq!(app.waiting(), None);
+        app.share_once_there_is_room(|_| unreachable!("nothing is missing"));
+
+        app.hold = Some(Hold::Memory);
+        assert_eq!(app.status_line(), "Waiting for 6 GB of free memory");
+        let small = mesh_tray::model_selection::SMALL;
+        let disk = Hold::Disk(small.into(), 3);
+        app.next_room = Instant::now();
+        app.share_once_there_is_room(|_| Ok((None, Some(disk.clone()))));
+        assert!(app.pending_settings.is_none() && app.next_room > Instant::now());
+        assert_eq!(app.hold, Some(disk));
+        assert_eq!(
+            app.waiting_and_hint().unwrap(),
+            "Not enough disk space for Qwen3.5 4B. Free 3 GB more. Mesh looks again every minute."
+        );
+        app.share_once_there_is_room(|_| unreachable!("not every second"));
+        // The model that waits is the one that was chosen: nothing to change.
+        app.app.model = Some(small.into());
+        app.follow_share_rules(App::pick);
+        assert!(app.pending_settings.is_none());
+        // The choice only counts where that model fits.
+        let counts = app.app.chosen_model(None).is_some();
+        app.hold = Some(Hold::Disk("another".into(), 3));
+        app.follow_share_rules(App::pick);
+        assert_eq!(app.pending_settings.take().is_some(), counts);
+        app.stopping = None;
+        app.hold = Some(Hold::Disk(small.into(), 3));
+
+        // Not while this machine waits for an answer from the mesh.
+        for active in [1, 0] {
+            app.next_room = Instant::now();
+            app.snapshot.activity = Some(status::Activity {
+                active,
+                ..Default::default()
+            });
+            app.share_once_there_is_room(|_| Ok((Some(small.into()), None)));
+            assert_eq!(app.pending_settings.is_some(), active == 0);
+        }
     }
 
     #[test]

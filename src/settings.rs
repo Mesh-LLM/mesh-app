@@ -156,6 +156,37 @@ pub fn validate_invite(invite: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `invite` says that its time is over. The engine then only uses it on a
+/// computer that joined with it before. Elsewhere it runs alone, and says so in
+/// its log only.
+pub fn expired(invite: &str, now_ms: u64) -> bool {
+    base64url(invite)
+        .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
+        .and_then(|invite| invite["expires_at_unix_ms"].as_u64())
+        .is_some_and(|end| end <= now_ms)
+}
+
+fn base64url(text: &str) -> Option<Vec<u8>> {
+    let (mut bytes, mut bits, mut held) = (Vec::new(), 0u32, 0);
+    for c in text.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return None,
+        };
+        bits = (bits << 6 | u32::from(value)) & 0xFFFF;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            bytes.push((bits >> held) as u8);
+        }
+    }
+    Some(bytes)
+}
+
 /// Whether pasted text is worth prefilling a join field with. A signed invite is
 /// a long base64url token — around 2,200 characters — so this is deliberately
 /// not the same thing as valid: a short word from the clipboard is not an
@@ -168,6 +199,17 @@ pub fn looks_like_invite(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invite_past_its_time_is_known_before_joining() {
+        // {"version":1,"expires_at_unix_ms":1798445120839,"mesh_id":"~~~???"}
+        let invite = "eyJ2ZXJzaW9uIjoxLCJleHBpcmVzX2F0X3VuaXhfbXMiOjE3OTg0NDUxMjA4MzksIm1lc2hfaWQiOiJ-fn4_Pz8ifQ";
+        assert!(!expired(invite, 1_798_445_120_838));
+        assert!(expired(invite, 1_798_445_120_839));
+        // Not for this app to judge: the engine reads it.
+        assert!(!expired("their-invite", u64::MAX));
+        assert!(!expired("e30", u64::MAX));
+    }
     #[test]
     fn compute_defaults_on_and_off_survives_join_and_restart() {
         let mut settings: Settings = serde_json::from_str("{}").unwrap();
