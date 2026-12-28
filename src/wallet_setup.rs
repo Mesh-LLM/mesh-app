@@ -155,7 +155,9 @@ fn install_one(plugin: &Plugin, options: &PluginInstallOptions) -> Result<(), St
     let expected = plugin
         .pin(&triple)
         .ok_or_else(|| format!("no {} build for {triple}", plugin.name))?;
-    let response = ureq::get(&plugin.archive_url(&triple))
+    let response = crate::https::agent()
+        .build()
+        .get(&plugin.archive_url(&triple))
         .timeout(std::time::Duration::from_secs(300))
         .call()
         .map_err(|e| format!("could not download {}: {e}", plugin.name))?;

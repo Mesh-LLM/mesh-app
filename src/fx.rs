@@ -9,7 +9,7 @@ use std::time::Duration;
 pub const EVERY: Duration = Duration::from_secs(10 * 60);
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    crate::https::agent()
         .timeout(Duration::from_secs(5))
         .redirects(0)
         .build()

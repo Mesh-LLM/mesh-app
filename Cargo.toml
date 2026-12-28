@@ -21,6 +21,8 @@ dirs = "6"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
 sha2 = "0.10"
 ed25519-dalek = "3"
 tempfile = "3"

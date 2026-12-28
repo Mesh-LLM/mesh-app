@@ -61,7 +61,9 @@ fn look(build: &str) -> Result<Option<String>, String> {
 }
 
 fn get(url: &str) -> Result<Value, String> {
-    let reply = ureq::get(url)
+    let reply = crate::https::agent()
+        .build()
+        .get(url)
         .set("User-Agent", "Mesh")
         .set("Accept", "application/vnd.github+json")
         .timeout(Duration::from_secs(20))

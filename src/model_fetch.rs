@@ -189,31 +189,18 @@ fn short_by(left: u64, free: u64) -> Option<u64> {
     (left > 0 && missing > 0).then(|| missing.div_ceil(1_000_000_000))
 }
 
-/// Whether Hugging Face answers, whatever it says. An antivirus that reads
-/// encrypted traffic answers in its place with a certificate of its own. The
-/// engine trusts it, as Windows does. This client only knows the public ones.
+/// Whether Hugging Face answers, whatever it says.
 pub fn reachable() -> bool {
     let host = std::env::var("HF_ENDPOINT").unwrap_or_default();
     let host = match host.trim_end_matches('/') {
         "" => "https://huggingface.co",
         host => host,
     };
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::https::agent()
         .timeout(Duration::from_secs(10))
-        .try_proxy_from_env(true)
         .build();
-    match agent.head(&format!("{host}/robots.txt")).call() {
-        Err(ureq::Error::Transport(e)) => refused_an_answer(&e),
-        _ => true,
-    }
-}
-
-/// Whether there was an answer, but not one that rustls accepts.
-fn refused_an_answer(e: &ureq::Transport) -> bool {
-    use std::io::{Error, ErrorKind};
-    std::error::Error::source(e)
-        .and_then(|e| e.downcast_ref::<Error>())
-        .is_some_and(|e| e.kind() == ErrorKind::InvalidData)
+    let answer = agent.head(&format!("{host}/robots.txt")).call();
+    !matches!(answer, Err(ureq::Error::Transport(_)))
 }
 
 #[cfg(test)]
@@ -273,27 +260,6 @@ mod tests {
         assert_eq!(progress(SMALL), None);
         assert_eq!(coming_in_to(hub.path()), 1);
         assert_eq!(progress("someone/else@1:Q4"), None);
-    }
-
-    #[test]
-    fn an_answer_that_is_not_trusted_is_an_answer() {
-        use std::io::{Read, Write};
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("https://{}", server.local_addr().unwrap());
-        let call = || match ureq::head(&url).call() {
-            Err(ureq::Error::Transport(e)) => refused_an_answer(&e),
-            other => panic!("{other:?}"),
-        };
-        std::thread::scope(|threads| {
-            threads.spawn(|| {
-                let (mut client, _) = server.accept().unwrap();
-                let _ = client.read(&mut [0; 1024]);
-                let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
-            });
-            assert!(call());
-        });
-        drop(server);
-        assert!(!call(), "nobody there");
     }
 
     #[test]

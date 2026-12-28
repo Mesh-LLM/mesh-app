@@ -18,6 +18,7 @@ pub mod engine_runtime;
 pub mod fx;
 pub mod gaming;
 mod graphics;
+mod https;
 pub mod identity;
 pub mod login;
 pub mod model_fetch;
