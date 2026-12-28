@@ -91,10 +91,14 @@ pub fn prompt_card(title: &str, detail: &str, action: &str) -> Option<String> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn prompt_card(title: &str, detail: &str, action: &str) -> Option<String> {
-    if !confirm(title, detail, action) {
-        return None;
+    // Read first: with nothing to join there is nothing to ask.
+    match paste_text() {
+        Ok(text) => confirm(title, detail, action).then_some(text),
+        Err(why) => {
+            notice(title, &why);
+            None
+        }
     }
-    paste_text().ok()
 }
 
 pub fn confirm(title: &str, detail: &str, action: &str) -> bool {

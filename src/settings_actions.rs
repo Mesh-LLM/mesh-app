@@ -141,6 +141,10 @@ impl App {
             };
             match saved {
                 Ok(()) => {
+                    // Only Reset changes them here.
+                    if self.settings.share_rules != next.share_rules {
+                        self.share.replace(&next.share_rules);
+                    }
                     self.settings = next;
                     self.snapshot = status::Snapshot::default();
                     self.error = None;
@@ -217,6 +221,13 @@ impl App {
                 self.error = Some("Engine exited during payment reset; private state was not retired. Quit and reopen Mesh.".into());
             }
             Ok(()) => {
+                // The next engine is told the prices kept here.
+                let free = self.app.free_of_charge();
+                self.action_error = free
+                    .save(&self.root)
+                    .err()
+                    .map(|e| format!("Could not save that models are free now: {e}"));
+                self.app = free;
                 self.retire_private = true;
                 self.queue_settings(self.settings_after_reset());
             },
@@ -244,6 +255,41 @@ mod tests {
         assert_eq!(
             std::fs::read(root.path().join("launcher.json")).unwrap(),
             before
+        );
+    }
+
+    #[test]
+    fn reset_leaves_no_price_and_sharing_goes_by_the_usual_rules_again() {
+        use mesh_tray::app_config::LADDER;
+        use mesh_tray::share_rules::{evaluate, Readings};
+        let root = tempfile::tempdir().unwrap();
+        // Hours that never include the current one.
+        let minute = Readings::quick().minute.unwrap();
+        let mut settings = settings::Settings::default();
+        settings.share_rules.hours_on = true;
+        settings.share_rules.hours.start = (minute + 120) % 1440;
+        settings.share_rules.hours.end = (minute + 180) % 1440;
+        let mut app = App::new(root.path().into(), settings);
+        assert!(!app.share.allows());
+        let model = LADDER[0].model;
+        assert!(app.app.price_for(model).is_some());
+
+        let (engine, _stop, _done) = Engine::fixture();
+        app.child = Some(engine);
+        app.complete_reset(Ok(()));
+        for app in [
+            &app.app,
+            &mesh_tray::app_config::AppConfig::load(root.path()),
+        ] {
+            assert_eq!(app.price_for(model), None);
+        }
+
+        let rules = app.pending_settings.take().unwrap().share_rules;
+        app.share.replace(&rules);
+        // Whatever else this machine is doing, the hours no longer matter.
+        assert_eq!(
+            app.share.allows(),
+            evaluate(&rules, Readings::quick()).is_ok()
         );
     }
 

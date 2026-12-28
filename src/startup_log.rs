@@ -13,6 +13,9 @@ use std::path::Path;
 /// small enough that a multi-megabyte log costs nothing to explain.
 const TAIL: u64 = 64 * 1024;
 
+/// Above this, mesh.log starts again. The one before is kept beside it.
+const FULL: u64 = 10 * 1024 * 1024;
+
 /// What starts the line that a Mesh process ends with when it fails.
 pub const LAST_WORDS: &str = "Mesh: ";
 
@@ -22,6 +25,29 @@ pub const LAST_WORDS: &str = "Mesh: ";
 /// left by an earlier run is never reported as this run's reason.
 pub fn reason(log: &Path, from: u64) -> Option<String> {
     reason_in(&tail(log, from)?)
+}
+
+/// Start mesh.log again once it is full; whether it was. The tray and its engine
+/// keep it open, so it is emptied in place: each of their lines goes to the end
+/// of the file, wherever that is.
+pub fn trim(root: &Path) -> bool {
+    trim_above(root, FULL)
+}
+
+fn trim_above(root: &Path, full: u64) -> bool {
+    let log = root.join("mesh.log");
+    if !log.metadata().is_ok_and(|meta| meta.len() > full) {
+        return false;
+    }
+    // A full disk is one more reason to empty it.
+    if let Err(e) = std::fs::copy(&log, root.join("mesh.log.old")) {
+        eprintln!("Could not keep the full log: {e}");
+    }
+    let emptied = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&log)
+        .and_then(|file| file.set_len(0));
+    emptied.is_ok()
 }
 
 fn tail(log: &Path, from: u64) -> Option<String> {
@@ -136,6 +162,27 @@ mod tests {
         assert_eq!(
             reason_in(&text).unwrap(),
             "failed to load native runtime library ggml-base.dll"
+        );
+    }
+
+    #[test]
+    fn a_full_log_starts_again_under_the_programs_that_write_it() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let log = root.path().join("mesh.log");
+        let mut engine = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        writeln!(engine, "a long night").unwrap();
+        assert!(!trim_above(root.path(), 100));
+        assert!(trim_above(root.path(), 5));
+        writeln!(engine, "morning").unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "morning\n");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("mesh.log.old")).unwrap(),
+            "a long night\n"
         );
     }
 

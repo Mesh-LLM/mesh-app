@@ -66,15 +66,15 @@ impl Default for Settings {
 impl Settings {
     pub fn load(root: &Path) -> Result<Self, String> {
         let path = root.join("launcher.json");
-        let settings: Self = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+        let settings: Self = match crate::app_config::read_patiently(&path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
                 format!(
                     "Cannot read {}: {e}. Existing choice left unchanged.",
                     path.display()
                 )
             })?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
         };
         settings.validate()?;
         Ok(settings)
@@ -135,7 +135,7 @@ pub fn home() -> Result<PathBuf, String> {
         .ok_or_else(|| "Cannot locate your home directory".into())
 }
 
-/// Launcher-owned state: `launcher.json` and `mesh.log`, and nothing else.
+/// Launcher-owned state: `launcher.json` and the logs, and nothing else.
 pub fn data_root() -> Result<PathBuf, String> {
     Ok(home()?.join(".mesh-app"))
 }
@@ -222,6 +222,31 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         settings.save(root.path()).unwrap();
         assert!(!Settings::load(root.path()).unwrap().share_compute);
+    }
+
+    /// Mesh would stay off after a sign-in otherwise, when antivirus programs
+    /// read everything.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_held_for_a_moment_does_not_keep_mesh_off() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            share_compute: false,
+            ..Default::default()
+        };
+        settings.save(root.path()).unwrap();
+        let alone = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(root.path().join("launcher.json"))
+            .unwrap();
+        let antivirus = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(alone);
+        });
+        assert!(!Settings::load(root.path()).unwrap().share_compute);
+        antivirus.join().unwrap();
     }
 
     #[test]
