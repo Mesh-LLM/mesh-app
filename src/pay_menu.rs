@@ -5,6 +5,7 @@
 //! The title shows a balance only after a successful read with a wallet present.
 //! Every form reads Mesh fresh when clicked.
 use crate::native::{self as ui, InvoiceAction};
+use mesh_tray::panel_ipc::{Funding, Invoice, CLOSE_INVOICE, FUND};
 use mesh_tray::payments::{
     self, format_sats, sats_to_msat, Balance, Client, Command, FundingInvoice, Mode, Policy,
     PolicyStatus, Pricing, Receipt, Transaction,
@@ -17,6 +18,11 @@ use std::time::{Duration, Instant};
 /// Balance poll while Mesh is ready. Any action refreshes at once; a failed
 /// read just waits for the next tick and keeps the last good balance.
 const REFRESH: Duration = Duration::from_secs(10);
+
+/// How long a wallet that was just installed is given to answer, and the wait
+/// between two tries. The first invoice also creates the wallet.
+const WALLET_START: Duration = Duration::from_secs(90);
+const RETRY: Duration = Duration::from_secs(3);
 
 enum Job {
     Balance,
@@ -41,7 +47,18 @@ enum Reply {
     Pricing(String, Result<BTreeMap<String, Pricing>, payments::Error>),
     Done(Result<serde_json::Value, payments::Error>),
     Invoice(Result<FundingInvoice, payments::Error>),
-    Receipt(Result<Receipt, payments::Error>),
+    Receipt(String, Result<Receipt, payments::Error>),
+}
+
+/// The Add funds form the panel draws.
+#[derive(Default)]
+struct PanelForm {
+    shown: Funding,
+    /// Asking for an invoice: the amount, until when, and the next try.
+    asking: Option<(Option<u64>, Instant, Option<Instant>)>,
+    /// The payment waited for, and when to look for it again; `None` during a
+    /// look.
+    awaited: Option<(String, Option<Instant>)>,
 }
 
 fn describe(error: &payments::Error) -> String {
@@ -81,6 +98,7 @@ pub struct Payments {
     private_off_pending: bool,
     next_private_off: Instant,
     last_invoice: Option<(String, String, Vec<u8>, String)>,
+    form: PanelForm,
     spending: Option<mesh_tray::panel_ipc::Spending>,
     spending_target: Option<(u16, u32)>,
     spending_busy: bool,
@@ -116,6 +134,7 @@ impl Payments {
             jobs,
             replies,
             last_invoice: None,
+            form: PanelForm::default(),
             spending: None,
             spending_target: None,
             spending_busy: false,
@@ -135,6 +154,7 @@ impl Payments {
 
     pub fn begin_reset(&mut self, target: (u16, u32)) -> Result<(), String> {
         self.reset_result = None;
+        self.form = PanelForm::default();
         self.jobs
             .send((target.0, target.1, Job::Reset))
             .map_err(|_| "Payments worker is unavailable".into())
@@ -176,6 +196,11 @@ impl Payments {
             }
         }
         self.poll_setup();
+        if public {
+            self.tick_form(target, now);
+        } else {
+            self.form = PanelForm::default();
+        }
         if public {
             self.private_off = None;
         } else if let Some(t) = target {
@@ -233,6 +258,97 @@ impl Payments {
         }
     }
 
+    pub fn funding(&self) -> Funding {
+        self.form.shown.clone()
+    }
+
+    /// The panel's form: ask again for an invoice, or look for its payment.
+    fn tick_form(&mut self, target: Option<(u16, u32)>, now: Instant) {
+        let Some(t) = target else {
+            return;
+        };
+        if let Some((amount, _, next)) = &mut self.form.asking {
+            if next.is_some_and(|at| now >= at) {
+                *next = None;
+                let job = Job::Invoice(*amount);
+                self.send(t, job);
+            }
+        } else if let Some((hash, next)) = &mut self.form.awaited {
+            if next.is_some_and(|at| now >= at) {
+                *next = None;
+                let job = Job::Receipt(hash.clone());
+                self.send(t, job);
+            }
+        }
+    }
+
+    /// Answer an action in the form it came from: the panel's, or a dialog.
+    fn tell(&mut self, id: &str, title: &str, detail: &str) {
+        if id.starts_with(FUND) {
+            self.form.shown.working = None;
+            self.form.shown.note = Some(format!("{title}. {detail}"));
+        } else {
+            ui::notice(title, detail);
+        }
+    }
+
+    fn invoice_for_the_panel(&mut self, result: Result<FundingInvoice, payments::Error>) {
+        use payments::Error::{Transport, Unavailable};
+        let Some((_, until, next)) = &mut self.form.asking else {
+            return;
+        };
+        let now = Instant::now();
+        if matches!(result, Err(Unavailable | Transport)) && now < *until {
+            *next = Some(now + RETRY);
+            return;
+        }
+        self.form.asking = None;
+        self.form.shown = match result {
+            Ok(inv) => {
+                self.next_refresh = now;
+                self.form.awaited = Some((inv.payment_hash, Some(now + REFRESH)));
+                Funding {
+                    invoice: Some(Invoice {
+                        bolt11: inv.bolt11,
+                        amount_msat: inv.amount_msat,
+                        expires_at_ms: inv.expires_at_ms,
+                        received_msat: None,
+                    }),
+                    ..Default::default()
+                }
+            }
+            Err(e) => Funding {
+                note: Some(format!("Could not create an invoice: {}.", describe(&e))),
+                ..Default::default()
+            },
+        };
+    }
+
+    /// What the wallet says of the invoice in the panel.
+    fn receipt_for_the_panel(&mut self, result: Result<Receipt, payments::Error>) {
+        if let (Ok(Receipt::Received(msat)), Some(invoice)) =
+            (&result, &mut self.form.shown.invoice)
+        {
+            invoice.received_msat = Some(*msat);
+            self.form.shown.note = None;
+            self.form.awaited = None;
+            self.next_refresh = Instant::now();
+            return;
+        }
+        self.form.shown.note = match result {
+            Ok(Receipt::Received(_) | Receipt::Unknown) => None,
+            Ok(Receipt::Pending) => Some("The payment is on its way.".into()),
+            Ok(Receipt::Failed) => Some("The wallet reports this payment failed.".into()),
+            Err(e) => Some(format!(
+                "Could not look for the payment: {}. Mesh keeps trying.",
+                describe(&e)
+            )),
+        };
+        if let Some((_, next)) = &mut self.form.awaited {
+            *next = Some(Instant::now() + REFRESH);
+        }
+    }
+
     pub fn has_wallet(&self) -> bool {
         self.wallet()
     }
@@ -266,7 +382,8 @@ impl Payments {
                 self.replay = Some((id, pid));
                 self.restart_requested = true;
             }
-            Err(e) => ui::notice(
+            Err(e) => self.tell(
+                &id,
                 "Could not set up your wallet",
                 &format!("{e}. Nothing was changed; try again."),
             ),
@@ -366,10 +483,15 @@ impl Payments {
                 "Mesh did not save that",
                 &format!("{}. Nothing was changed.", describe(&e)),
             ),
+            Reply::Invoice(result) if self.form.asking.is_some() => {
+                self.invoice_for_the_panel(result)
+            }
+            // The panel's form is gone, and only macOS has another.
+            Reply::Invoice(_) if cfg!(not(target_os = "macos")) => {}
             Reply::Invoice(Ok(inv)) => {
                 self.next_refresh = Instant::now();
                 let detail = invoice_detail(self.balance, &inv, now_ms());
-                match crate::qr::png(&crate::qr::lightning_uri(&inv.bolt11), 6) {
+                match mesh_tray::qr::png(&mesh_tray::qr::lightning_uri(&inv.bolt11), 6) {
                     Ok(png) => {
                         self.last_invoice =
                             Some((inv.bolt11.clone(), detail, png, inv.payment_hash.clone()));
@@ -379,7 +501,14 @@ impl Payments {
                 }
             }
             Reply::Invoice(Err(e)) => ui::notice("Could not create an invoice", &describe(&e)),
-            Reply::Receipt(result) => {
+            Reply::Receipt(hash, result)
+                if self.form.awaited.as_ref().is_some_and(|(h, _)| *h == hash) =>
+            {
+                self.receipt_for_the_panel(result)
+            }
+            // The panel closed its invoice during the look.
+            Reply::Receipt(..) if self.last_invoice.is_none() => {}
+            Reply::Receipt(_, result) => {
                 let text = match result {
                     Ok(Receipt::Received(msat)) => format!("Received {}.", format_sats(msat)),
                     Ok(Receipt::Pending) => "Payment is on its way but not settled yet.".into(),
@@ -426,11 +555,29 @@ impl Payments {
         if !id.starts_with("pay:") {
             return false;
         }
+        if id == CLOSE_INVOICE {
+            self.form = PanelForm::default();
+            return true;
+        }
+        // Checked first: setting up a wallet takes a restart of Mesh.
+        let in_panel = match id.strip_prefix(FUND).map(fund_amount) {
+            // One at a time.
+            Some(_) if self.form.asking.is_some() || self.setup.is_some() => return true,
+            Some(Ok(amount)) => Some(amount),
+            Some(Err(e)) => {
+                self.form.shown.note = Some(format!("{}.", describe(&e)));
+                return true;
+            }
+            None => None,
+        };
         let Some(t) = target else {
-            ui::notice("Mesh is still starting", "Try again in a moment.");
+            self.tell(id, "Mesh is still starting", "Try again in a moment.");
             return true;
         };
         if self.setup.is_some() || self.replay.is_some() {
+            if in_panel.is_some() {
+                return true;
+            }
             ui::notice(
                 "Setting up your wallet",
                 "This opens by itself when it is ready.",
@@ -443,10 +590,21 @@ impl Payments {
                 let _ = done.send(mesh_tray::wallet_setup::install());
             });
             self.setup = Some((id.to_string(), t.1, result));
+            if in_panel.is_some() {
+                self.form.shown = Funding {
+                    working: Some("Installing a Lightning wallet for you. Mesh then restarts, and the invoice appears here.".into()),
+                    ..Default::default()
+                };
+                return true;
+            }
             ui::notice(
                 "Setting up your wallet",
                 "Paying and getting paid use a Lightning wallet. Mesh is installing one for you and will restart; this opens by itself when it is ready.",
             );
+            return true;
+        }
+        if let Some(amount) = in_panel {
+            self.ask_for_the_panel(t, amount);
             return true;
         }
         match id {
@@ -470,6 +628,18 @@ impl Payments {
             _ => {}
         }
         true
+    }
+
+    fn ask_for_the_panel(&mut self, t: (u16, u32), amount: Option<u64>) {
+        self.form = PanelForm {
+            shown: Funding {
+                working: Some("Creating the invoice…".into()),
+                ..Default::default()
+            },
+            asking: Some((amount, Instant::now() + WALLET_START, None)),
+            awaited: None,
+        };
+        self.send(t, Job::Invoice(amount));
     }
 
     fn edit_pay(&mut self, t: (u16, u32), p: &PolicyStatus) {
@@ -648,11 +818,12 @@ fn run(target: (u16, u32), client: Client, job: Job) -> Reply {
         Job::ReadPricing(model) => Reply::Pricing(model, client.execute(&Command::Pricing)),
         Job::Run(command) => Reply::Done(client.execute(&command)),
         Job::Invoice(amount_msat) => Reply::Invoice(client.execute(&Command::Fund { amount_msat })),
-        Job::Receipt(hash) => Reply::Receipt(
-            client
+        Job::Receipt(hash) => {
+            let result = client
                 .execute::<Vec<Transaction>>(&Command::Transactions { limit: 200 })
-                .map(|txs| payments::receipt(&txs, &hash)),
-        ),
+                .map(|txs| payments::receipt(&txs, &hash));
+            Reply::Receipt(hash, result)
+        }
     }
 }
 
@@ -844,6 +1015,73 @@ mod tests {
         assert!(d.contains("any amount (payer chooses)"));
         assert!(d.contains("about 10 min"));
         assert!(!invoice_detail(None, &inv, 0).contains("Balance"));
+    }
+
+    fn an_invoice() -> FundingInvoice {
+        FundingInvoice {
+            bolt11: "lnbc1".into(),
+            payment_hash: "hash".into(),
+            payee: "me".into(),
+            amount_msat: Some(5_000_000),
+            expires_at_ms: 60_000,
+        }
+    }
+
+    #[test]
+    fn the_panel_waits_for_a_wallet_that_starts_then_for_its_payment() {
+        // Nothing listens there, and replies are fed by hand.
+        let mut p = Payments::new(None);
+        let t = (1, 7);
+        p.ask_for_the_panel(t, Some(5_000_000));
+        let invoice = |r| Reply::Invoice(r);
+        p.handle(invoice(Err(payments::Error::Unavailable)), Some(t));
+        assert!(p.funding().working.is_some(), "it is still starting");
+        assert!(p.form.asking.as_ref().unwrap().2.is_some(), "asks again");
+
+        p.handle(invoice(Ok(an_invoice())), Some(t));
+        let shown = p.funding();
+        assert_eq!((shown.working, shown.note), (None, None));
+        assert_eq!(shown.invoice.unwrap().amount_msat, Some(5_000_000));
+
+        let look = |hash: &str, r| Reply::Receipt(hash.into(), r);
+        p.handle(look("hash", Err(payments::Error::Transport)), Some(t));
+        assert!(p.funding().note.is_some() && p.form.awaited.is_some());
+        p.handle(look("hash", Ok(Receipt::Unknown)), Some(t));
+        assert_eq!(p.funding().note, None);
+        p.handle(look("hash", Ok(Receipt::Received(5_000_000))), Some(t));
+        assert_eq!(p.funding().invoice.unwrap().received_msat, Some(5_000_000));
+        assert!(p.form.awaited.is_none(), "nothing left to look for");
+    }
+
+    #[test]
+    fn the_panel_says_why_there_is_no_invoice() {
+        let mut p = Payments::new(None);
+        let t = (1, 7);
+        // Said before a wallet is installed for it.
+        assert!(p.click("pay:fund=12.5", Some(t), &[]));
+        assert_eq!(
+            p.funding().note.as_deref(),
+            Some("Enter a whole number of sats.")
+        );
+        assert!(p.setup.is_none());
+        assert!(p.click("pay:fund=12", None, &[]));
+        assert_eq!(
+            p.funding().note.as_deref(),
+            Some("Mesh is still starting. Try again in a moment.")
+        );
+
+        p.ask_for_the_panel(t, None);
+        p.form.asking.as_mut().unwrap().1 = Instant::now();
+        p.handle(Reply::Invoice(Err(payments::Error::Transport)), Some(t));
+        let shown = p.funding();
+        assert!(shown.working.is_none() && shown.note.is_some());
+
+        // A look that ends after the invoice was closed opens nothing.
+        p.ask_for_the_panel(t, None);
+        p.handle(Reply::Invoice(Ok(an_invoice())), Some(t));
+        assert!(p.click(CLOSE_INVOICE, Some(t), &[]));
+        p.handle(Reply::Receipt("hash".into(), Ok(Receipt::Unknown)), Some(t));
+        assert_eq!(p.funding(), Funding::default());
     }
 
     #[test]

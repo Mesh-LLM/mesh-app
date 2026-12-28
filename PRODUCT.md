@@ -30,7 +30,8 @@ restart requires an engine containing mesh-llm #1896; see DESIGN.md.
   trust decisions of its own and writes nothing to the user's trust store.
 - Payments (engine with mesh-llm #1926), in the panel: balance, Pay (daily
   limit, off by default), Get paid (one price for the served model) and Add
-  funds (Lightning invoice, optional amount). Mesh keeps
+  funds (Lightning invoice, optional amount; a native dialog on macOS, a form
+  and a QR code in the panel elsewhere). Mesh keeps
   all money state; the tray only asks and displays. See DESIGN.md.
 - Native menu is minimal: status, Settings… (the panel), Chat, Quit.
   The panel holds every control, with a prominent Chat and a small Console

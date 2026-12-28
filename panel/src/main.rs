@@ -71,6 +71,9 @@ enum Section {
 struct Panel {
     root: PathBuf,
     daily_limit: Option<Entity<gpui_kit::component::input::InputState>>,
+    fund_sats: Option<Entity<gpui_kit::component::input::InputState>>,
+    /// The invoice it was drawn from, for how many pixels, its side, the image.
+    qr: Option<(String, u32, u32, QrImage)>,
     /// The saved limit the field was filled with, in msat.
     limit_shown: Option<u64>,
     ports: Option<advanced::Ports>,
@@ -138,6 +141,15 @@ impl Panel {
             state.serving = None;
             state.share_status = "Sharing is off".into();
         }
+        if std::env::var("MESH_PANEL_PREVIEW_INVOICE").as_deref() == Ok("1") {
+            state.funding.invoice = Some(panel_ipc::Invoice {
+                // Made up, as long as a real one.
+                bolt11: format!("lnbc50u1p{}", "0preview".repeat(38)),
+                amount_msat: Some(5_000_000),
+                expires_at_ms: spending::now_ms() + 3_599_000,
+                received_msat: None,
+            });
+        }
         if std::env::var("MESH_PANEL_PREVIEW_STOPPED").as_deref() == Ok("1") {
             state.stopped = true;
             state.serving = None;
@@ -152,6 +164,8 @@ impl Panel {
         Self {
             root: PathBuf::new(),
             daily_limit: None,
+            fund_sats: None,
+            qr: None,
             limit_shown: None,
             ports: None,
             app: state.preferences.clone(),
@@ -184,6 +198,8 @@ impl Panel {
             app: state.preferences.clone(),
             state,
             daily_limit: None,
+            fund_sats: None,
+            qr: None,
             limit_shown: None,
             ports: None,
             preview: false,
@@ -311,11 +327,17 @@ impl Panel {
         if next.state.sharing && !self.state.sharing {
             self.opened = None;
         }
+        let invoice = next.state.funding.invoice.is_some();
+        if invoice && self.state.funding.invoice.is_none() {
+            // It takes the place of a longer section: show it from its top.
+            self.follow = 3;
+        }
         self.state = next.state;
         self.app = next.app;
         self.auto = next.auto;
         self.error = still_true(self.error.take(), self.state.busy);
-        if changed || self.copied.is_some() {
+        // The time it can still be paid goes down.
+        if changed || self.copied.is_some() || invoice {
             cx.notify();
         }
     }
@@ -613,6 +635,11 @@ fn mask(alpha: &[u8], width: u32, color: u32) -> std::sync::Arc<RenderImage> {
     let buffer = image::RgbaImage::from_raw(width, height, bgra).expect("bundled artwork");
     std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
 }
+
+type QrImage = std::sync::Arc<RenderImage>;
+
+/// How long a copy is confirmed.
+const COPIED: Duration = Duration::from_secs(4);
 
 const ARMS: usize = 5;
 
@@ -1236,14 +1263,18 @@ impl Render for Panel {
             transition(id, target, smooth(), window, cx)
         });
         // Kept until the section has finished folding.
-        let pay = (!private && shown[Section::Payments as usize] > 0.)
-            .then(|| self.spending_card(palette, window, cx));
+        let invoice = st.funding.invoice.clone();
+        let earn = earn.filter(|_| invoice.is_none());
+        let pay = (!private && shown[Section::Payments as usize] > 0.).then(|| match &invoice {
+            Some(invoice) => self.invoice_card(invoice, palette, window, cx),
+            None => self.spending_card(palette, window, cx),
+        });
 
         let api_port = st.api_port;
         let model_id = st.model_id.clone();
         let copied = self
             .copied
-            .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
+            .filter(|(what, at)| *what != "invoice" && at.elapsed() < COPIED)
             .map(|(w, _)| w);
         let agent_card = card(palette, "agent", "")
             .child(div().child(format!(

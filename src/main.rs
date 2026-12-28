@@ -9,7 +9,6 @@ mod native;
 mod native;
 mod pay_menu;
 use mesh_tray::payment_reset;
-mod qr;
 mod settings_actions;
 mod share_menu;
 use mesh_tray::status;
@@ -1067,6 +1066,7 @@ impl App {
             spending: self.pay.spending(),
             spending_busy: self.pay.spending_busy(),
             spending_error: self.pay.spending_error(),
+            funding: self.pay.funding(),
             usd_per_btc_cents: Some(self.usd_per_btc.load(std::sync::atomic::Ordering::Relaxed))
                 .filter(|c| *c > 0),
             update: self.newer.page().is_some(),
