@@ -4,6 +4,9 @@ use gpui_kit::component::input::{Input, InputState};
 
 impl Panel {
     pub(super) fn save_spending(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.answer_first() {
+            return;
+        }
         if let Some(why) = self.blocked() {
             self.error = Some(why.into());
             cx.notify();

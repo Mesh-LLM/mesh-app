@@ -26,6 +26,9 @@ fn parse_ports(api: &str, console: &str) -> Result<(u16, u16), String> {
 
 impl Panel {
     fn change(&mut self, action: panel_ipc::Action, cx: &mut Context<Self>) {
+        if self.answer_first() {
+            return;
+        }
         self.error = match self.blocked() {
             Some(why) => Some(why.into()),
             None => panel_ipc::send_action(&self.root, &action).err(),

@@ -27,7 +27,8 @@ sha2 = "0.10"
 ed25519-dalek = "3"
 tempfile = "3"
 fs2 = "0.4"
-rfd = "0.16"
+# On Windows, without this feature, a question can only say "OK" and "Cancel".
+rfd = { version = "0.16", features = ["common-controls-v6"] }
 qrcode = { version = "0.14", default-features = false }
 png = "0.17"
 

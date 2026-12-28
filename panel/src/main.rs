@@ -189,9 +189,25 @@ impl Panel {
         }
     }
 
+    /// Mesh waits for the answer to a question, which is in front again. What
+    /// was clicked is not kept: it would run later, once that is answered.
+    fn answer_first(&self) -> bool {
+        #[cfg(windows)]
+        {
+            !self.preview && panel_ipc::question_in_front(self.state.tray_pid)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     fn pick(&mut self, private: bool, cx: &mut Context<Self>) {
         if self.preview {
             self.act("preview", cx);
+            return;
+        }
+        if self.answer_first() {
             return;
         }
         let saved = !self.state.public;
@@ -202,6 +218,9 @@ impl Panel {
     }
 
     fn act(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.answer_first() {
+            return;
+        }
         #[cfg(windows)]
         panel_ipc::let_in_front(self.state.tray_pid);
         self.error = if self.preview {
@@ -224,6 +243,9 @@ impl Panel {
     }
 
     fn edit(&mut self, f: impl FnOnce(&mut AppConfig), cx: &mut Context<Self>) {
+        if self.answer_first() {
+            return;
+        }
         if let Some(why) = self.blocked() {
             self.error = Some(why.into());
             cx.notify();
