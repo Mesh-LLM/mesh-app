@@ -960,8 +960,8 @@ impl App {
         let model_id = self.spawned_model.clone().filter(|_| ready);
         let state = mesh_tray::panel_ipc::State {
             model_id,
-            goose_available: mesh_tray::agent_launch::find_agent("goose").is_some(),
-            pi_available: mesh_tray::agent_launch::find_agent("pi").is_some(),
+            goose_available: mesh_tray::agent_launch::offered("goose"),
+            pi_available: mesh_tray::agent_launch::offered("pi"),
             api_port: self.settings.api_port,
             console_port: self.settings.console_port,
             memory_limit_gb: self.settings.memory_limit_gb,

@@ -4,8 +4,10 @@
 //! already there, rather than the app editing other tools' config files.
 
 /// The local OpenAI-compatible base URL the engine listens on.
+/// An address rather than `localhost`: Windows tries IPv6 first for that name,
+/// where the engine does not listen, and Python clients lose 2 s per request.
 pub fn endpoint(api_port: u16) -> String {
-    format!("http://localhost:{api_port}/v1")
+    format!("http://127.0.0.1:{api_port}/v1")
 }
 
 /// A prompt to paste into an agent. `model` is the model this node serves,
@@ -40,12 +42,12 @@ mod tests {
     #[test]
     fn prompt_names_the_endpoint_model_and_asks_to_preserve_config() {
         let p = prompt(9447, Some("Qwen3-8B"));
-        assert!(p.contains("http://localhost:9447/v1"));
+        assert!(p.contains("http://127.0.0.1:9447/v1"));
         assert!(p.contains("`Qwen3-8B`"));
         assert!(p.contains("Keep my existing providers"));
         assert!(p.contains("one short chat request"));
         let p = prompt(1234, None);
-        assert!(p.contains("Pick a model from `http://localhost:1234/v1/models`"));
-        assert_eq!(endpoint(9447), "http://localhost:9447/v1");
+        assert!(p.contains("Pick a model from `http://127.0.0.1:1234/v1/models`"));
+        assert_eq!(endpoint(9447), "http://127.0.0.1:9447/v1");
     }
 }

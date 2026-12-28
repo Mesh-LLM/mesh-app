@@ -71,6 +71,8 @@ pub struct Payments {
     reset_result: Option<Result<(), String>>,
     /// Runtime pid whose payments were verified off for private mode.
     private_off: Option<u32>,
+    /// Last failure logged for a runtime pid, so each one is written once.
+    private_off_error: Option<(u32, String)>,
     /// Wallet plugin install in flight: (clicked item, runtime pid, result).
     setup: Option<Setup>,
     /// Installed; the engine must restart to load it, then `.0` reopens.
@@ -119,6 +121,7 @@ impl Payments {
             next_spending: Instant::now(),
             reset_result: None,
             private_off: None,
+            private_off_error: None,
             setup: None,
             replay: None,
             restart_requested: false,
@@ -270,6 +273,16 @@ impl Payments {
         let _ = self.jobs.send((port, pid, job));
     }
 
+    /// Whether this failure is new for this runtime, and so worth logging.
+    fn note_private_off_error(&mut self, pid: u32, error: &str) -> bool {
+        let failure = (pid, error.to_string());
+        if self.private_off_error.as_ref() == Some(&failure) {
+            return false;
+        }
+        self.private_off_error = Some(failure);
+        true
+    }
+
     fn handle(&mut self, reply: Reply, target: Option<(u16, u32)>) {
         match reply {
             Reply::Spending(t, result) => {
@@ -309,8 +322,13 @@ impl Payments {
                 self.private_off_pending = false;
                 match result {
                     Ok(()) => self.private_off = Some(pid),
-                    // Logged to mesh.log; retried on the next refresh.
-                    Err(e) => eprintln!("private mode: could not turn payments off: {e}"),
+                    // Retried on every refresh: a payments plugin that cannot
+                    // start answers like one that is still starting.
+                    Err(e) => {
+                        if self.note_private_off_error(pid, &e) {
+                            eprintln!("private mode: could not turn payments off yet: {e}");
+                        }
+                    }
                 }
             }
             Reply::Balance(result) => {
@@ -738,6 +756,19 @@ mod tests {
             !p.spending_busy && p.spending_error.is_some(),
             "real failures keep retrying"
         );
+    }
+
+    #[test]
+    fn a_repeated_private_mode_failure_is_logged_once_per_runtime() {
+        let mut p = Payments::new(None);
+        assert!(p.note_private_off_error(7, "Unavailable"));
+        assert!(!p.note_private_off_error(7, "Unavailable"));
+        assert!(p.note_private_off_error(7, "Transport"));
+        assert!(p.note_private_off_error(8, "Transport"));
+        // The failure stays retryable: only a success marks the runtime done.
+        p.handle(Reply::PrivateOff(9, Err("Transport".into())), None);
+        assert_eq!(p.private_off_error, Some((9, "Transport".into())));
+        assert!(p.private_off.is_none() && !p.private_off_pending);
     }
 
     #[test]

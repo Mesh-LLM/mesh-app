@@ -36,6 +36,13 @@ pub fn script(goose: &Path, profile: &Path, folder: &Path, port: u16, model: &st
     )
 }
 
+/// Whether Mesh can start this agent for the user, which only macOS offers. The
+/// tray asks on every tick, so nothing is searched elsewhere: a Windows `PATH`
+/// can hold a network folder, and one that is gone holds the menu for 40 s.
+pub fn offered(name: &str) -> bool {
+    cfg!(target_os = "macos") && find_agent(name).is_some()
+}
+
 pub fn find_agent(name: &str) -> Option<PathBuf> {
     if !matches!(name, "goose" | "pi") {
         return None;
