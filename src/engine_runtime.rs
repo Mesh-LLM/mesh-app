@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 /// Written by the engine process while it downloads, read by the tray.
 const FILE: &str = "engine-download.json";
 
+/// What this app downloaded. The folder is shared with Skippy's own command,
+/// so only these are removed once a newer engine has taken their place.
+const OURS: &str = "engine-files.json";
+
 /// The engine's own switch, stronger than its config: `1` keeps it from
 /// downloading and `0` lets it.
 const NO_DOWNLOAD: &str = "MESH_LLM_NO_RUNTIME_DOWNLOAD";
@@ -133,7 +137,9 @@ pub async fn ensure(profile: &Path, progress: Option<PathBuf>) -> Result<(), Str
     if found != Installed::Fits && other_install_ended(progress.as_deref()).await {
         found = installed(&selection)?;
     }
+    let ours = progress.as_ref().map(|file| file.with_file_name(OURS));
     if found == Installed::Fits {
+        remove_earlier(ours.as_deref());
         return Ok(());
     }
     let mut options = native::mesh_native_runtime_install_options();
@@ -173,6 +179,17 @@ pub async fn ensure(profile: &Path, progress: Option<PathBuf>) -> Result<(), Str
     match fetched {
         Ok(outcome) => {
             eprintln!("Engine runtime ready: {}", outcome.runtime.path.display());
+            let new = Ours {
+                release: outcome.runtime.release_version,
+                id: outcome.runtime.native_runtime_id,
+            };
+            // Under any other name it would pass for an earlier one.
+            if new.release == native::current_runtime_release() {
+                if let Some(file) = &ours {
+                    remember(file, new);
+                }
+            }
+            remove_earlier(ours.as_deref());
             Ok(())
         }
         Err(e) if found == Installed::ProcessorOnly => {
@@ -255,6 +272,87 @@ fn remove_broken_installs(cache: &native::NativeRuntimeCache, older_than: Durati
         }
     }
     copying
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Ours {
+    release: String,
+    id: String,
+}
+
+fn downloaded(file: &Path) -> Vec<Ours> {
+    std::fs::read(file)
+        .ok()
+        .and_then(|text| serde_json::from_slice(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_downloaded(file: &Path, list: &[Ours]) {
+    if let Ok(text) = serde_json::to_vec(list) {
+        let _ = std::fs::write(file, text);
+    }
+}
+
+fn remember(file: &Path, new: Ours) {
+    let mut list = downloaded(file);
+    if !list.contains(&new) {
+        list.push(new);
+        write_downloaded(file, &list);
+    }
+}
+
+/// Each engine brings its own files, 400 to 900 MB of them for some cards.
+fn remove_earlier(ours: Option<&Path>) {
+    if let (Some(file), Ok(cache)) = (ours, native::default_native_runtime_cache()) {
+        remove_all_but(&cache, file, native::current_runtime_release());
+    }
+}
+
+fn remove_all_but(cache: &native::NativeRuntimeCache, file: &Path, current: &str) {
+    let list = downloaded(file);
+    let mut left = list.clone();
+    left.retain(|old| {
+        if old.release == current {
+            return true;
+        }
+        let dir = cache.runtime_dir(&old.release, &old.id);
+        // Tried again at the next start.
+        if in_use(&dir) {
+            return true;
+        }
+        match cache.remove(&old.release, &old.id) {
+            Ok(removed) => {
+                if removed {
+                    eprintln!("Removed the files of an earlier engine: {}", dir.display());
+                }
+                // Only goes if nothing else is in it.
+                let _ = std::fs::remove_dir(cache.root().join(&old.release));
+                false
+            }
+            Err(e) => {
+                eprintln!("Could not remove {}: {e:#}", dir.display());
+                true
+            }
+        }
+    });
+    if left != list {
+        write_downloaded(file, &left);
+    }
+}
+
+/// Windows lets nobody write to a library that a program has loaded. It would
+/// not let it be removed either, only the files around it.
+fn in_use(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                in_use(&path)
+            } else {
+                std::fs::OpenOptions::new().write(true).open(path).is_err()
+            }
+        })
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -371,6 +469,63 @@ mod tests {
         assert_eq!(table("mesh_version = \"0.81.0\""), Wanted::LeftToUser);
         // A mistake elsewhere in the file does not turn downloads back on.
         assert_eq!(table("download = false\n["), Wanted::LeftToUser);
+    }
+
+    #[test]
+    fn an_earlier_engine_goes_only_if_this_app_downloaded_it_and_nobody_runs_it() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(OURS);
+        let cache = native::NativeRuntimeCache::new(root.path().join("cache"));
+        let add = |release: &str, id: &str| {
+            let dir = cache.runtime_dir(release, id);
+            std::fs::create_dir_all(dir.join("lib")).unwrap();
+            let library = dir.join("lib").join("engine.dll");
+            std::fs::write(&library, "x").unwrap();
+            library
+        };
+        let ours = |release: &str, id: &str| {
+            let ours = Ours {
+                release: release.into(),
+                id: id.into(),
+            };
+            remember(&file, ours.clone());
+            ours
+        };
+        let (old, theirs) = (add("1.0.0", "cuda"), add("1.0.0", "cpu"));
+        let (alone, now) = (add("1.1.0", "cuda"), add("2.0.0", "cuda"));
+        ours("1.0.0", "cuda");
+        ours("1.1.0", "cuda");
+        let current = ours("2.0.0", "cuda");
+
+        remove_all_but(&cache, &file, "2.0.0");
+        assert!(!old.exists() && !alone.exists());
+        assert!(theirs.exists() && now.exists());
+        assert!(!cache.root().join("1.1.0").exists(), "nothing else in it");
+        assert_eq!(downloaded(&file), [current]);
+
+        // A list somebody edited names nothing outside the folder.
+        ours("..", "elsewhere");
+        let outside = root.path().join("elsewhere");
+        std::fs::create_dir(&outside).unwrap();
+        remove_all_but(&cache, &file, "2.0.0");
+        assert!(outside.exists());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let old = add("1.0.0", "cuda");
+            let beside = old.with_file_name("other.dll");
+            std::fs::write(&beside, "x").unwrap();
+            ours("1.0.0", "cuda");
+            // FILE_SHARE_READ, as for a library that is loaded.
+            let mut loaded = std::fs::OpenOptions::new();
+            let loaded = loaded.read(true).share_mode(1).open(&old).unwrap();
+            remove_all_but(&cache, &file, "2.0.0");
+            assert!(old.exists() && beside.exists(), "whole or not at all");
+            drop(loaded);
+            remove_all_but(&cache, &file, "2.0.0");
+            assert!(!old.exists());
+        }
     }
 
     #[test]
