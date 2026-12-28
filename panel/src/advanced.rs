@@ -102,7 +102,7 @@ impl Panel {
         palette: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Card {
         let busy = self.state.busy;
         let show_host = self.state.show_host;
         let activity = self.state.activity;
@@ -147,7 +147,7 @@ impl Panel {
                 )
                 .child(muted(palette, folder))
         });
-        card(palette, "")
+        card(palette, "advanced", "")
             .gap_5()
             .child(
                 group()

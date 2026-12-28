@@ -44,7 +44,7 @@ impl Panel {
         palette: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Card {
         let st = self.state.clone();
         // Filled again when the saved limit changes. An empty field that was
         // drawn before Mesh answered would erase that limit.
@@ -57,7 +57,7 @@ impl Panel {
         let input = self.daily_limit.as_ref().expect("created above");
         let enabled = st.spending.as_ref().is_some_and(|p| p.enabled);
         let disabled = st.busy || st.spending_busy || st.spending.is_none();
-        card(palette, "Pay for models")
+        card(palette, "pay", "Pay for models")
             .child(
                 switch("pay-enabled", "Allow paid models", enabled)
                     .disabled(disabled)

@@ -5,6 +5,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use gpui_kit::base::motion::{transition, Easing, MotionReveal, Transition};
+use gpui_kit::base::ElementExt;
 use gpui_kit::component::{
     button::{Button, ButtonGroup, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
@@ -486,14 +487,100 @@ fn model_choices(state: &State) -> Vec<(Option<String>, String)> {
 }
 
 /// The body of an unfolded section.
-fn card(palette: Palette, title: &'static str) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .px_5()
-        .pb_4()
-        .when(!title.is_empty(), |d| d.child(muted(palette, title)))
+fn card(palette: Palette, id: &'static str, title: &'static str) -> Card {
+    Card {
+        id,
+        lines: 0,
+        body: div().flex().flex_col().gap_2().px_5().pb_4(),
+    }
+    .when(!title.is_empty(), |c| c.child(muted(palette, title)))
+}
+
+/// A column of lines, each of which the keyboard brings into view.
+struct Card {
+    id: &'static str,
+    lines: usize,
+    body: Div,
+}
+
+impl ParentElement for Card {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        for element in elements {
+            let line = Line::new((self.id, self.lines), element);
+            self.lines += 1;
+            self.body.extend([line.into_any_element()]);
+        }
+    }
+}
+
+impl Styled for Card {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.body.style()
+    }
+}
+
+impl IntoElement for Card {
+    type Element = Div;
+
+    fn into_element(self) -> Div {
+        self.body
+    }
+}
+
+/// What the window keeps: the panel's own state is loaded on another thread.
+#[derive(Default)]
+struct View {
+    scroll: ScrollHandle,
+    /// The last control that had the focus.
+    focused: Option<FocusHandle>,
+}
+
+impl Global for View {}
+
+/// One line of the panel, which scrolls into view when the keyboard reaches it.
+#[derive(IntoElement)]
+struct Line {
+    id: ElementId,
+    content: AnyElement,
+}
+
+impl Line {
+    fn new(id: impl Into<ElementId>, content: impl IntoElement) -> Self {
+        Self {
+            id: id.into(),
+            content: content.into_any_element(),
+        }
+    }
+}
+
+impl RenderOnce for Line {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let handle = window.use_keyed_state(self.id, cx, |_, cx| cx.focus_handle());
+        let handle = handle.read(cx).clone();
+        div()
+            .track_focus(&handle)
+            // Before the content: after it, it would measure from its end.
+            .on_prepaint(move |line, window, cx| {
+                if !handle.contains_focused(window, cx) {
+                    return;
+                }
+                let focused = window.focused(cx);
+                let view = cx.default_global::<View>();
+                if view.focused == focused {
+                    return;
+                }
+                view.focused = focused;
+                let scroll = view.scroll.clone();
+                // Not after a click: what is clicked is in view, and would move
+                // away from the mouse.
+                if window.last_input_was_keyboard() {
+                    // With some room for the ring around the control.
+                    scroll_to(&scroll, line.dilate(px(8.)));
+                    window.request_animation_frame();
+                }
+            })
+            .child(self.content)
+    }
 }
 
 fn chip(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> Button {
@@ -852,7 +939,7 @@ impl Render for Panel {
             );
         }
 
-        let rules_card = card(palette, "")
+        let rules_card = card(palette, "rules", "")
             .child(
                 switch("hours", "Only at certain hours", rules.hours_on)
                     .on_click(cx.listener(|p, _, _, cx| p.act("share:hours", cx))),
@@ -1073,7 +1160,7 @@ impl Render for Panel {
                     cx,
                 )
             };
-            let mut c = card(palette, "Earn for compute shared").child(
+            let mut c = card(palette, "earn", "Earn for compute shared").child(
                 switch(
                     "earn",
                     format!("Charge for {}", app_config::label(m)),
@@ -1153,7 +1240,7 @@ impl Render for Panel {
             .copied
             .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
             .map(|(w, _)| w);
-        let agent_card = card(palette, "")
+        let agent_card = card(palette, "agent", "")
             .child(div().child(format!(
                 "OpenAI-compatible API: {}",
                 mesh_tray::agent_setup::endpoint(api_port)
@@ -1218,11 +1305,12 @@ impl Render for Panel {
         let mut lines: Vec<Div> = update_row
             .into_iter()
             .chain(model_row)
-            .map(|r| item().child(r))
+            .enumerate()
+            .map(|(i, r)| item().child(Line::new(("row", i), r)))
             .collect();
-        lines.push(item().child(network));
+        lines.push(item().child(Line::new("network", network)));
         let mut unfolding = None;
-        let mut section = |s: Section, id, title, now: String, body: Vec<Div>| {
+        let mut section = |s: Section, id, title, now: String, body: Vec<Card>| {
             let is_open = open == Some(s);
             let shown = shown[s as usize];
             let header =
@@ -1235,6 +1323,7 @@ impl Render for Panel {
                 // The hero comes first in the scrolled column.
                 unfolding = Some((lines.len() + 1, shown));
             }
+            let header = Line::new(("section", s as usize), header);
             lines.push(item().child(header).when(shown > 0., |d| {
                 let body = div().flex().flex_col().opacity(shown).children(body);
                 d.child(MotionReveal::new(
@@ -1275,9 +1364,7 @@ impl Render for Panel {
             advanced_card.into_iter().collect(),
         );
 
-        // The window keeps it: panel state is loaded on another thread.
-        let scroll = window.use_keyed_state("scroll", cx, |_, _| ScrollHandle::new());
-        let scroll = scroll.read(cx).clone();
+        let scroll = cx.default_global::<View>().scroll.clone();
         if let Some((line, shown)) = unfolding.filter(|_| self.follow > 0) {
             keep_in_view(&scroll, line);
             if shown >= 1. {
@@ -1286,8 +1373,17 @@ impl Render for Panel {
             window.request_animation_frame();
         }
 
+        // A key goes to what has the focus: with nothing focused, as when the panel
+        // opens or when a control goes away, Tab would do nothing.
+        let panel = window.use_keyed_state("focus", cx, |_, cx| cx.focus_handle());
+        let panel = panel.read(cx).clone();
+        if window.focused(cx).is_none() {
+            window.focus(&panel, cx);
+        }
+
         let content = div()
             .id("panel")
+            .track_focus(&panel)
             .track_scroll(&scroll)
             .flex_1()
             .min_h_0()
@@ -1295,7 +1391,7 @@ impl Render for Panel {
             .flex()
             .flex_col()
             .text_sm()
-            .child(hero)
+            .child(Line::new("hero", hero))
             .children(lines)
             .into_any_element();
         div()
@@ -1326,18 +1422,33 @@ fn height(room: Option<Pixels>) -> f32 {
     room.map_or(640., |room| (f32::from(room) - frame).clamp(240., 640.))
 }
 
-/// Scroll just enough to show the whole of `line`, never past its own title.
+/// Scroll down just enough to show the whole of `line`, never past its own title.
 fn keep_in_view(scroll: &ScrollHandle, line: usize) {
-    let Some(item) = scroll.bounds_for_item(line) else {
+    let Some(mut item) = scroll.bounds_for_item(line) else {
         return;
     };
+    item.origin.y += scroll.offset().y;
+    if item.bottom() > scroll.bounds().bottom() {
+        scroll_to(scroll, item);
+    }
+}
+
+/// Scroll just enough to show `line`, given where it is in the window.
+fn scroll_to(scroll: &ScrollHandle, line: Bounds<Pixels>) {
     let (view, mut offset) = (scroll.bounds(), scroll.offset());
-    let hidden = item.bottom() + offset.y - view.bottom();
-    let above = item.top() + offset.y - view.top();
-    let step = hidden.min(above);
-    if step > px(0.) {
-        offset.y -= step;
-        scroll.set_offset(offset);
+    offset.y -= step(line.top() - view.top(), line.bottom() - view.bottom());
+    // Not past either end.
+    offset.y = offset.y.clamp(-scroll.max_offset().y, px(0.));
+    scroll.set_offset(offset);
+}
+
+/// How far to scroll for a line whose top is `above` that of the view, when
+/// negative, and whose end is `hidden` below that of the view, when positive.
+fn step(above: Pixels, hidden: Pixels) -> Pixels {
+    if above < px(0.) {
+        above
+    } else {
+        hidden.min(above).max(px(0.))
     }
 }
 
@@ -1500,6 +1611,17 @@ mod tests {
         arm_at, arrival, errors, fold_name, headline, height, model_choices, px, step_name,
         still_true, Palette, Panel, State, ARMS, BUSY, LADDER, OPENING,
     };
+
+    #[test]
+    fn the_view_follows_the_keyboard_both_ways() {
+        let step = |above, hidden| f32::from(super::step(px(above), px(hidden)));
+        assert_eq!(step(30., -80.), 0., "in view");
+        assert_eq!(step(400., 25.), 25.);
+        assert_eq!(step(-60., -300.), -60.);
+        // Taller than the view: its title, not its end.
+        assert_eq!(step(40., 200.), 40.);
+        assert_eq!(step(-10., 200.), -10.);
+    }
 
     #[test]
     fn the_title_bar_stays_on_a_small_screen() {
