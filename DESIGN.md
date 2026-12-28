@@ -110,8 +110,12 @@ Add funds takes an optional amount (blank lets the payer choose) and shows the
 BOLT11 invoice as a `LIGHTNING:` QR with Copy and Check payment. Check matches
 this invoice's payment hash in the wallet's transactions; balance growth is not
 treated as receipt. Funding never enables spending. The tray serves one model,
-so Get paid prices that model (same price for input and output). No send/withdraw UI. Forms are AppKit only;
-other platforms say so.
+so Get paid prices that model (same price for input and output). No send/withdraw UI.
+
+The native dialogs are AppKit only. Elsewhere the panel draws the form and the QR code
+itself, in the Payments section, and Mesh looks for the payment every ten
+seconds instead of offering Check payment. The panel only sends the amount and
+shows what the tray publishes: it never talks to the wallet.
 
 ## Share compute
 
@@ -264,5 +268,6 @@ shared only when sunny never starts to share at night. `location` is ignored.
 `MESH_PANEL_PREVIEW_OPEN=rules|agent|payments|advanced` unfolds a section in the
 preview, `MESH_PANEL_PREVIEW_OFF=1` shows sharing switched off,
 `MESH_PANEL_PREVIEW_STOPPED=1` an engine that could not start,
-`MESH_PANEL_PREVIEW_WORKING=1` shows requests running, and
+`MESH_PANEL_PREVIEW_WORKING=1` shows requests running,
+`MESH_PANEL_PREVIEW_INVOICE=1` an invoice to pay in the Payments section, and
 `MESH_PANEL_PREVIEW_UPDATE=1` a newer version.

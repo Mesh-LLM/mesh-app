@@ -28,6 +28,7 @@ pub mod other_engine;
 pub mod panel_ipc;
 pub mod presence;
 pub mod pressure;
+pub mod qr;
 pub mod settings;
 pub mod share_rules;
 pub mod status;

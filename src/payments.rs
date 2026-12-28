@@ -123,7 +123,9 @@ pub struct Balance {
 }
 
 /// What the wallet reports for one funding invoice. Absence from a bounded
-/// list is `Unknown`, never "not paid".
+/// list is `Unknown`, never "not paid". An invoice nobody has paid yet is
+/// `Unknown` too: the wallet lists it as pending from the start, and only
+/// `claiming` says that a payment is arriving.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Receipt {
     Received(u64),
@@ -139,7 +141,8 @@ pub fn receipt(transactions: &[Transaction], payment_hash: &str) -> Receipt {
     {
         Some(t) => match t.status {
             PaymentStatus::Succeeded => Receipt::Received(t.amount_msat),
-            PaymentStatus::Pending => Receipt::Pending,
+            PaymentStatus::Pending if t.claiming => Receipt::Pending,
+            PaymentStatus::Pending => Receipt::Unknown,
             PaymentStatus::Failed => Receipt::Failed,
         },
         None => Receipt::Unknown,

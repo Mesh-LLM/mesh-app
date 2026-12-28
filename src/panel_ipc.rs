@@ -54,6 +54,8 @@ pub struct State {
     pub spending: Option<Spending>,
     pub spending_busy: bool,
     pub spending_error: Option<String>,
+    /// The Add funds form, where the panel draws it.
+    pub funding: Funding,
     /// USD cents per BTC for the "≈ $" hints; `None` until a rate is known.
     pub usd_per_btc_cents: Option<u64>,
     /// A newer Mesh can be downloaded.
@@ -75,6 +77,34 @@ pub struct Spending {
     pub spent_msat: u64,
     pub remaining_msat: u64,
 }
+
+/// How far adding funds from the panel is. macOS has native dialogs for it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Funding {
+    /// What Mesh is doing for it now.
+    pub working: Option<String>,
+    /// What became of the last step.
+    pub note: Option<String>,
+    pub invoice: Option<Invoice>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Invoice {
+    pub bolt11: String,
+    /// `None`: the payer chooses.
+    pub amount_msat: Option<u64>,
+    pub expires_at_ms: u64,
+    /// It was paid.
+    pub received_msat: Option<u64>,
+}
+
+/// Starts the action that makes an invoice; the amount in sats follows, or
+/// nothing to let the payer choose.
+pub const FUND: &str = "pay:fund=";
+/// Closes the invoice. It can still be paid until it expires.
+pub const CLOSE_INVOICE: &str = "pay:close";
 
 /// What became of a change made while Mesh applies another.
 pub const BUSY: &str = "Not saved, Mesh is restarting. Try again in a moment.";

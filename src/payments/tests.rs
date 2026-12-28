@@ -183,6 +183,17 @@ fn receipt_matches_the_invoice_hash_not_balance_growth() {
 }
 
 #[test]
+fn an_unpaid_invoice_is_not_a_payment_on_its_way() {
+    // What Lexe answers for an invoice it just made.
+    let unpaid = r#"{"amount_msat":1000000,"created_at_ms":1,"fee_msat":0,"id":"1","inbound":true,
+        "payment_hash":"h","settled_at_ms":null,"status":"pending","status_msg":"invoice generated"}"#;
+    let mut tx: Transaction = serde_json::from_str(unpaid).unwrap();
+    assert_eq!(receipt(std::slice::from_ref(&tx), "h"), Receipt::Unknown);
+    tx.claiming = true;
+    assert_eq!(receipt(&[tx], "h"), Receipt::Pending);
+}
+
+#[test]
 fn sats_display_groups_thousands() {
     assert_eq!(format_sats(0), "0 sats");
     assert_eq!(format_sats(1_000), "1 sat");
