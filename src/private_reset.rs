@@ -283,6 +283,12 @@ mod tests {
         );
         assert!(!pending(launcher.path()));
     }
+    /// Lets a lock go at once. Closing the file is not enough on Unix: a program
+    /// that another test starts right then holds it too, until it is running.
+    fn end(lock: std::fs::File) {
+        fs2::FileExt::unlock(&lock).unwrap();
+    }
+
     #[test]
     fn live_runtime_lock_blocks_reset() {
         let root = tempfile::tempdir().unwrap();
@@ -291,7 +297,7 @@ mod tests {
         let file = std::fs::File::create(instance.join("lock")).unwrap();
         fs2::FileExt::lock_exclusive(&file).unwrap();
         assert!(check_runtime_locks(root.path()).is_err());
-        drop(file);
+        end(file);
         assert!(check_runtime_locks(root.path()).is_ok());
     }
 
@@ -315,7 +321,7 @@ mod tests {
         for (id, port) in [("2", Some(3131)), ("3", None)] {
             let other = live(id, port);
             assert_eq!(check(), Err(OTHER_RUNTIME.into()), "{port:?}");
-            drop(other);
+            end(other);
             assert_eq!(check(), Ok(()));
         }
     }

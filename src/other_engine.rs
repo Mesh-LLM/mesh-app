@@ -92,6 +92,9 @@ mod tests {
         let (running, port) = engine(root.path(), &ours[..10]);
         assert!(shares(None));
         assert!(!shares(Some(port)), "this app's own");
+        // Closing it is not enough on Unix: a program that another test starts
+        // right then holds the lock too, until it is running.
+        fs2::FileExt::unlock(&running).unwrap();
         drop(running);
         assert!(!shares(None), "it has ended");
 
