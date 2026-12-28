@@ -43,6 +43,7 @@ restart requires an engine containing mesh-llm #1896; see DESIGN.md.
 - Launcher state is `~/.mesh-app/launcher.json` and `mesh.log`, and nothing else.
 - The panel shows what most people need. Whatever is left goes in Advanced,
   folded by default, and only if the engine really applies it: a memory limit,
+  the folder of the models,
   hiding this computer's name and GPU from the mesh, ports, the engine config
   and the log.
 - One reset concept, not two: changing mode forgets the Mesh being left. No

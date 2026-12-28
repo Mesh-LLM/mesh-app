@@ -135,6 +135,11 @@ impl Engine {
         let mut command = Command::new(&exe);
         #[cfg(windows)]
         command.env("PATH", path_from(&exe, std::env::var_os("PATH")));
+        // Also while its drive is gone: the engine must not download everything
+        // again to another one.
+        if let Some(folder) = &spec.settings.models_folder {
+            command.env("HF_HUB_CACHE", folder);
+        }
         let mut child = command
             .arg(ENGINE_ARG)
             // Per-child filtering the in-process engine could not do: these

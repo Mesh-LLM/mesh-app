@@ -339,6 +339,8 @@ enum Hold {
     Disk(String, u64),
     /// Another engine on this computer shares as the same node.
     Elsewhere,
+    /// The folder the user chose for the models, on a drive that was unplugged.
+    Folder,
 }
 
 /// The model to share, or why there is none.
@@ -356,6 +358,7 @@ impl Hold {
                 format!("Not enough disk space for {label}")
             }
             Self::Elsewhere => "Another Mesh shares already".into(),
+            Self::Folder => "The models folder is gone".into(),
         }
     }
 
@@ -365,6 +368,9 @@ impl Hold {
             Self::Disk(_, gb) => format!("Free {gb} GB more."),
             Self::Elsewhere => {
                 "It was started outside this app. Stop it to share from here.".into()
+            }
+            Self::Folder => {
+                "Plug its drive in again, or choose another folder under Advanced.".into()
             }
         }
     }
@@ -479,6 +485,7 @@ impl App {
             return;
         }
         self.restart_at = None;
+        mesh_tray::model_fetch::keep_in(self.settings.models_folder.clone());
         let limit = self.settings.memory_limit_gb;
         self.automatic_model = mesh_tray::model_selection::local_model(limit)
             .ok()
@@ -876,6 +883,13 @@ impl App {
                 }
             }
             "compute" => self.toggle_compute(),
+            "models-folder" => self.choose_models_folder(),
+            "models-folder-usual" => {
+                let mut next = self.settings.clone();
+                if next.models_folder.take().is_some() {
+                    self.queue_settings(next);
+                }
+            }
             "update" => {
                 if let Some(Err(e)) = self.newer.page().map(open::that) {
                     self.action_error = Some(format!("Could not open browser: {e}"));
@@ -972,6 +986,10 @@ impl App {
             console_port: self.settings.console_port,
             memory_limit_gb: self.settings.memory_limit_gb,
             memory_choices: self.memory_choices.clone(),
+            models_folder: mesh_tray::model_fetch::our_hub()
+                .filter(|_| cfg!(not(target_os = "macos")))
+                .map(|folder| folder.display().to_string()),
+            models_folder_chosen: self.settings.models_folder.is_some(),
             show_host: self.settings.show_host,
             at_login: login::enabled(),
             rules: self.settings.share_rules.clone(),
@@ -1277,7 +1295,7 @@ impl App {
         };
         let model_changed = self.spawned_share
             && !self.config_models
-            && self.hold != Some(Hold::Elsewhere)
+            && !matches!(self.hold, Some(Hold::Elsewhere | Hold::Folder))
             && chosen.is_some()
             && chosen != current;
         if settled && out_of_step(self.spawned_share, share, model_changed, starting) {
@@ -1331,16 +1349,27 @@ impl App {
             let short = !self.available_models.is_empty();
             return Ok((None, short.then_some(Hold::Memory)));
         };
+        if self.models_folder_is_gone() {
+            return Ok((None, Some(Hold::Folder)));
+        }
         Ok(match mesh_tray::model_fetch::missing_space(&model) {
             Some(gb) => (None, Some(Hold::Disk(model, gb))),
             None => (Some(model), None),
         })
     }
 
+    fn models_folder_is_gone(&self) -> bool {
+        let folder = self.settings.models_folder.as_ref();
+        folder.is_some_and(|folder| !folder.is_dir())
+    }
+
     /// Start the engine again once there is room for a model, when that does not
     /// interrupt an answer.
     fn share_once_there_is_room(&mut self, pick: impl FnOnce(&Self) -> Result<Picked, String>) {
-        let waits = matches!(self.hold, Some(Hold::Memory | Hold::Disk(..)));
+        let waits = matches!(
+            self.hold,
+            Some(Hold::Memory | Hold::Disk(..) | Hold::Folder)
+        );
         if !self.settled() || !waits || self.next_room > Instant::now() {
             return;
         }

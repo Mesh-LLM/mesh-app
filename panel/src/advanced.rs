@@ -120,6 +120,29 @@ impl Panel {
         let click = |id: &'static str, text, act: &'static str| {
             action(id, text).on_click(cx.listener(move |p, _, _, cx| p.act(act, cx)))
         };
+        let folder = self.state.models_folder.clone().map(|folder| {
+            let chosen = self.state.models_folder_chosen;
+            group()
+                .child(
+                    line("Models folder").child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .when(chosen, |d| {
+                                let usual = click(
+                                    "models-folder-usual",
+                                    "Use the usual one",
+                                    "models-folder-usual",
+                                );
+                                d.child(usual.disabled(busy))
+                            })
+                            .child(
+                                click("models-folder", "Change…", "models-folder").disabled(busy),
+                            ),
+                    ),
+                )
+                .child(muted(palette, folder))
+        });
         card(palette, "")
             .gap_5()
             .child(
@@ -132,6 +155,7 @@ impl Panel {
                         "Mesh picks and plans its model to fit within it.",
                     )),
             )
+            .children(folder)
             .child(
                 group()
                     .child(

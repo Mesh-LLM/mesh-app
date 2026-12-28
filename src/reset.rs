@@ -28,6 +28,7 @@ mod tests {
             api_port: 4243,
             share_rules: Default::default(),
             memory_limit_gb: Some(8),
+            models_folder: Some("models".into()),
             show_host: false,
         }
     }
@@ -41,6 +42,7 @@ mod tests {
         assert!(after.joins().is_empty());
         assert_eq!((after.console_port, after.api_port), (4242, 4243));
         assert_eq!((after.memory_limit_gb, after.show_host), (Some(8), false));
+        assert_eq!(after.models_folder, Some("models".into()));
     }
 
     #[test]

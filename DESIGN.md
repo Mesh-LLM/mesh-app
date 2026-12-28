@@ -207,8 +207,13 @@ Toolkit buttons/switches replace click-only div controls; OS VoiceOver
 verification remains separate from compilation.
 
 Advanced holds a memory limit (it caps the tray's own model pick as well as the
-engine's planning), whether other members see this computer's name and GPU, the
-two ports, and shortcuts to the engine config, the log and a restart. Each change
+engine's planning), the folder of the models (not on macOS), whether other
+members see this computer's name and GPU, the two ports, and shortcuts to the
+engine config, the log and a restart. The models folder is given to the engine as
+`HF_HUB_CACHE`. It must be on a drive of this computer that takes files over
+4 GB. While that drive is unplugged Mesh runs without sharing, looks for it
+again, and downloads nothing elsewhere. Models already downloaded are not moved,
+and Reset keeps the choice. Each change
 is checked by the tray before the engine is stopped, so a port already in use
 leaves the running engine alone. Finer engine settings stay in `config.toml`,
 which the app opens and never rewrites.
