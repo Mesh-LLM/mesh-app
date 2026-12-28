@@ -52,6 +52,8 @@ pub struct State {
     pub spending_error: Option<String>,
     /// USD cents per BTC for the "≈ $" hints; `None` until a rate is known.
     pub usd_per_btc_cents: Option<u64>,
+    /// A newer Mesh can be downloaded.
+    pub update: bool,
     /// Live inference counters for the Activity card.
     pub activity: Option<crate::status::Activity>,
     /// The tray's pid; the panel quits when it is gone.
