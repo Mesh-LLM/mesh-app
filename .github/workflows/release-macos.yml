@@ -6,6 +6,7 @@ name: Release macOS
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md']
   workflow_dispatch:
     inputs:
       publish:
@@ -14,7 +15,7 @@ on:
         default: false
 
 concurrency:
-  group: release-macos-${{ github.ref }}
+  group: release-macos-${{ github.ref }}-${{ github.event_name == 'push' || inputs.publish }}
   cancel-in-progress: false
 
 permissions:
