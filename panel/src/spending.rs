@@ -4,9 +4,13 @@ use gpui_kit::component::input::{Input, InputState};
 
 impl Panel {
     pub(super) fn save_spending(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if self.preview || self.state.busy || self.state.spending_busy {
-            self.error = Some("Settings were not saved: Mesh is busy or this is a preview.".into());
+        if let Some(why) = self.blocked() {
+            self.error = Some(why.into());
             cx.notify();
+            return;
+        }
+        // The controls are off while the last change is checked.
+        if self.state.spending_busy {
             return;
         }
         let limit = self
@@ -78,7 +82,7 @@ impl Panel {
                             .disabled(st.busy || st.spending_busy),
                     )
                     .child(
-                        chip("save-limit", "Save limit", false)
+                        action("save-limit", "Save limit")
                             .disabled(disabled)
                             .on_click(cx.listener(move |p, _, _, cx| p.save_spending(enabled, cx))),
                     ),
@@ -107,7 +111,7 @@ impl Panel {
                 (false, _) => "No wallet yet. Add funds to set one up.".into(),
             }))
             .child(
-                chip("fund", "Add funds (QR)…", false)
+                action("fund", "Add funds (QR)…")
                     .disabled(st.busy)
                     .on_click(cx.listener(|p, _, _, cx| p.act("pay:fund", cx))),
             )

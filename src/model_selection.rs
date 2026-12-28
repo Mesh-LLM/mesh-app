@@ -1,7 +1,5 @@
 //! Conservative launcher policy, not Mesh discovery or an inference-engine policy.
 //! Joining preserves local serving participation.
-use crate::settings::Connection;
-
 // Pinned OpenClaw recipes: d08c80a126097113d1b412d67aaa173aa889b4b8,
 // extensions/llama-cpp/src/model-catalog.ts. Budgets include 64K context/runtime.
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -15,22 +13,45 @@ pub const LARGE: &str =
 
 /// The same hardware-fit pick on the public and private mesh: on public the
 /// engine's own auto mode otherwise stays on standby with nothing loaded.
-pub fn local_model(_connection: &Connection) -> Result<Option<String>, String> {
+/// `limit` is the most memory, in GB, the user lets a model use.
+pub fn local_model(limit: Option<u16>) -> Result<Option<String>, String> {
     let total = memory_bytes()?;
     // Small hosts participate without automatically loading a local model.
     if total < 16 * GIB {
         return Ok(None);
     }
-    let available = crate::model_hardware::available_memory()?;
+    let available = crate::model_hardware::available_memory()?.min(limit_bytes(limit));
     // Only Apple Silicon is positively identified here as unified GPU memory.
     // Other platforms stay on CPU recipes until a usable GPU budget is probed.
     let accelerated = cfg!(all(target_os = "macos", target_arch = "aarch64"));
     choose(total, available, accelerated).map(|model| model.map(str::to_string))
 }
 
-/// Whether this machine can serve `model` at all (total memory and GPU),
-/// ignoring what is free right now. Used for an explicit choice.
-pub fn fits(model: &str) -> bool {
+fn limit_bytes(limit: Option<u16>) -> u64 {
+    limit.map_or(u64::MAX, |gb| u64::from(gb) * GIB)
+}
+
+/// A limit in the decimal GB the engine's own cap is written in.
+pub fn engine_gb(limit: u16) -> f64 {
+    limit_bytes(Some(limit)) as f64 / 1e9
+}
+
+/// Limits worth offering here: enough for the smallest recipe, and less than
+/// this machine has.
+pub fn memory_choices() -> Vec<u16> {
+    choices_below(memory_bytes().unwrap_or(0))
+}
+
+fn choices_below(total: u64) -> Vec<u16> {
+    [8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256]
+        .into_iter()
+        .filter(|gb| limit_bytes(Some(*gb)) < total)
+        .collect()
+}
+
+/// Whether this machine can serve `model` at all (total memory, GPU and the
+/// user's limit), ignoring what is free right now. Used for an explicit choice.
+pub fn fits(model: &str, limit: Option<u16>) -> bool {
     let Ok(total) = memory_bytes() else {
         return false;
     };
@@ -39,7 +60,9 @@ pub fn fits(model: &str) -> bool {
         .iter()
         .find(|(m, ..)| *m == model)
         .is_some_and(|(_, floor, required, gpu)| {
-            total >= floor * GIB && total / 4 * 3 >= required * GIB && (!gpu || accelerated)
+            total >= floor * GIB
+                && (total / 4 * 3).min(limit_bytes(limit)) >= required * GIB
+                && (!gpu || accelerated)
         })
 }
 
@@ -119,6 +142,21 @@ fn memory_bytes() -> Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_memory_limit_steps_down_the_ladder_and_every_offered_one_serves() {
+        let pick = |limit| choose(128 * GIB, (128 * GIB).min(limit_bytes(limit)), true).unwrap();
+        assert_eq!(pick(None), Some(LARGE));
+        assert_eq!(pick(Some(32)), Some(LARGE));
+        assert_eq!(pick(Some(24)), Some(GEMMA));
+        assert_eq!(pick(Some(12)), Some(GEMMA));
+        assert_eq!(pick(Some(8)), Some(SMALL));
+        assert_eq!(choices_below(16 * GIB), [8, 12]);
+        assert_eq!(choices_below(0), [0u16; 0]);
+        for limit in choices_below(512 * GIB) {
+            assert!(pick(Some(limit)).is_some(), "{limit} GB serves nothing");
+        }
+    }
 
     #[test]
     fn recipes_reserve_context_and_host_headroom() {

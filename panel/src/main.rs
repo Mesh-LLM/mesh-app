@@ -2,6 +2,9 @@
 //! owns the engine; the panel sends it actions (`panel_ipc::send`) and shows
 //! the state it publishes. Model and price are the app's own preferences in
 //! `mesh-app.toml`, applied by the tray.
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+use gpui_kit::base::motion::{transition, Easing, MotionReveal, Transition};
 use gpui_kit::component::{
     button::{Button, ButtonGroup, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
@@ -15,53 +18,59 @@ use mesh_tray::panel_ipc::{self, State};
 use mesh_tray::settings;
 use std::path::PathBuf;
 use std::time::Duration;
+mod advanced;
 mod spending;
 
+/// The brand is ink on paper, or paper on ink: no accent colour.
 #[derive(Clone, Copy)]
 struct Palette {
     bg: u32,
-    card: u32,
-    muted: u32,
-    accent: u32,
-    idle: u32,
-    sun: u32,
-    night: u32,
-    day: u32,
     text: u32,
+    muted: u32,
+    /// Hairlines between sections.
+    line: u32,
+    /// Borders of fields and buttons, and switches that are off: 3:1 or more
+    /// against `bg`.
+    control: u32,
+    hover: u32,
 }
 impl Palette {
     fn new(dark: bool) -> Self {
         if dark {
             Self {
-                bg: 0x14161a,
-                card: 0x1c1f24,
-                muted: 0x9a9fa8,
-                accent: 0x2f6fed,
-                idle: 0x2a2e35,
-                sun: 0xf5b942,
-                night: 0x22262e,
-                day: 0x3a3420,
-                text: 0xe6e8eb,
+                bg: 0x000000,
+                text: 0xffffff,
+                muted: 0x8f8f8f,
+                line: 0x242424,
+                control: 0x5e5e5e,
+                hover: 0x141414,
             }
         } else {
             Self {
-                bg: 0xf4f5f7,
-                card: 0xffffff,
-                muted: 0x59616e,
-                accent: 0x245edb,
-                idle: 0xd4d8df,
-                sun: 0x976800,
-                night: 0xe5e8ee,
-                day: 0xf4e7bf,
-                text: 0x20242b,
+                bg: 0xffffff,
+                text: 0x000000,
+                muted: 0x666666,
+                line: 0xe4e4e4,
+                control: 0x8c8c8c,
+                hover: 0xf2f2f2,
             }
         }
     }
 }
 
+/// Everything that is not needed every day, folded away.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Rules,
+    Agent,
+    Payments,
+    Advanced,
+}
+
 struct Panel {
     root: PathBuf,
     daily_limit: Option<Entity<gpui_kit::component::input::InputState>>,
+    ports: Option<advanced::Ports>,
     state: State,
     app: AppConfig,
     auto: Option<&'static str>,
@@ -69,15 +78,12 @@ struct Panel {
     /// Mode just picked (private?), shown at once until saved or cancelled.
     picked: Option<(bool, u64)>,
     preview: bool,
-    /// "Earn for hosting and Pay for models" expanded; hidden by default to keep it minimal.
-    more: bool,
-    /// "Use with your agent" expanded.
-    agent: bool,
-    /// "Activity" and "Advanced" expanded.
-    activity: bool,
-    advanced: bool,
-    /// Requests-done count last seen and when it went up: drives "SERVED".
-    served: (u64, Option<std::time::Instant>),
+    /// When the mark began to come together; `None` plays it on next draw.
+    opened: Option<std::time::Instant>,
+    /// The one section unfolded below the main controls, if any.
+    open: Option<Section>,
+    /// Frames left in which the view follows the section being unfolded.
+    follow: u8,
     /// What was last copied, shown as a confirmation for a few seconds.
     copied: Option<(&'static str, std::time::Instant)>,
 }
@@ -90,8 +96,17 @@ impl Panel {
             sharing: true,
             share_status: "Sharing enabled · serving Gemma 4 12B".into(),
             serving: Some("Gemma 4 12B".into()),
-            activity: Some(mesh_tray::status::Activity::default()),
+            activity: Some(mesh_tray::status::Activity {
+                output_tokens: 21_600,
+                completed: 36,
+                peers: 12,
+                serving_peers: 7,
+                ..Default::default()
+            }),
             api_port: 9447,
+            console_port: 3232,
+            memory_choices: vec![8, 12, 16, 24],
+            show_host: true,
             spending: Some(panel_ipc::Spending::default()),
             automatic_model: Some(LADDER[1].model.into()),
             available_models: LADDER[1..].iter().map(|r| r.model.into()).collect(),
@@ -100,11 +115,25 @@ impl Panel {
         if std::env::var("MESH_PANEL_PREVIEW_LONG_STATUS").as_deref() == Ok("1") {
             state.status = "Mesh is still stopping. App remains open and will finish the requested change when shutdown completes. No other processes were stopped.".into();
         }
-        let conditions = std::env::var("MESH_PANEL_PREVIEW_CONDITIONS").as_deref() == Ok("1");
-        if conditions {
+        if let Some(a) = state
+            .activity
+            .as_mut()
+            .filter(|_| std::env::var("MESH_PANEL_PREVIEW_WORKING").as_deref() == Ok("1"))
+        {
+            a.active = 2;
+            a.tps_tenths = Some(1_660);
+        }
+        if std::env::var("MESH_PANEL_PREVIEW_OFF").as_deref() == Ok("1") {
             state.sharing = false;
             state.serving = None;
             state.share_status = "Sharing is off".into();
+        }
+        if std::env::var("MESH_PANEL_PREVIEW_STOPPED").as_deref() == Ok("1") {
+            state.stopped = true;
+            state.serving = None;
+            state.activity = None;
+            state.status = "Port 3232 is already in use. Existing service left unchanged.".into();
+            state.error = Some(state.status.clone());
         }
         state
             .preferences
@@ -113,18 +142,23 @@ impl Panel {
         Self {
             root: PathBuf::new(),
             daily_limit: None,
+            ports: None,
             app: state.preferences.clone(),
             state,
             auto: Some(LADDER[1].model),
             error: Some("Read-only preview · no live Mesh connection".into()),
             picked: None,
             preview: true,
-            more: std::env::var("MESH_PANEL_PREVIEW_PAYMENTS").as_deref() == Ok("1"),
-            agent: false,
-            activity: true,
-            advanced: false,
-            served: (0, None),
+            opened: None,
+            open: match std::env::var("MESH_PANEL_PREVIEW_OPEN").as_deref() {
+                Ok("rules") => Some(Section::Rules),
+                Ok("agent") => Some(Section::Agent),
+                Ok("payments") => Some(Section::Payments),
+                Ok("advanced") => Some(Section::Advanced),
+                _ => None,
+            },
             copied: None,
+            follow: 3,
         }
     }
 
@@ -138,16 +172,15 @@ impl Panel {
             app: state.preferences.clone(),
             state,
             daily_limit: None,
+            ports: None,
             preview: false,
             auto,
             error: None,
             picked: None,
-            more: false,
-            agent: false,
-            activity: true,
-            advanced: false,
-            served: (0, None),
+            open: None,
+            opened: None,
             copied: None,
+            follow: 3,
             root,
         }
     }
@@ -160,30 +193,33 @@ impl Panel {
         let saved = !self.state.public;
         if private != saved && self.picked.is_none() {
             self.picked = Some((private, self.state.command_revision));
-            if private {
-                self.activity = true;
-            }
             self.act(if private { "private" } else { "public" }, cx);
         }
     }
 
     fn act(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.preview {
-            self.error = Some("Preview only — no Mesh settings are changed.".into());
-            cx.notify();
-            return;
-        }
-        if let Err(e) = panel_ipc::send(&self.root, id) {
-            self.error = Some(format!("Could not reach Mesh: {e}"));
-        }
+        self.error = if self.preview {
+            Some(PREVIEW.into())
+        } else {
+            panel_ipc::send(&self.root, id)
+                .err()
+                .map(|e| format!("Could not reach Mesh: {e}"))
+        };
         cx.notify();
     }
 
+    /// Why a setting cannot be saved now, if it cannot.
+    fn blocked(&self) -> Option<&'static str> {
+        if self.preview {
+            Some(PREVIEW)
+        } else {
+            self.state.busy.then_some(BUSY)
+        }
+    }
+
     fn edit(&mut self, f: impl FnOnce(&mut AppConfig), cx: &mut Context<Self>) {
-        if self.preview || self.state.busy {
-            self.error = Some(
-                "Preview only or Mesh is applying a change; preferences were not saved.".into(),
-            );
+        if let Some(why) = self.blocked() {
+            self.error = Some(why.into());
             cx.notify();
             return;
         }
@@ -222,22 +258,77 @@ impl Panel {
     }
 }
 
-/// Keep routine on/off state on the switch; only explain exceptions.
-fn sharing_notice(state: &State) -> Option<String> {
+const PREVIEW: &str = "Preview only. No Mesh settings are changed.";
+const BUSY: &str = "Not saved, Mesh is restarting. Try again in a moment.";
+
+/// What is left of the panel's own error: being busy is over once Mesh is not.
+fn still_true(error: Option<String>, busy: bool) -> Option<String> {
+    error.filter(|e| busy || e != BUSY)
+}
+
+/// What to show in red: the engine's error first, then what became of the last
+/// click, which never hides it. The headline already gives the engine's when
+/// nothing runs, unless it says that Mesh is starting or applying a change.
+fn errors(state: &State, own: Option<&String>) -> Vec<String> {
+    let in_headline = state.stopped && !state.starting && !state.busy;
+    let engine = state.error.iter().filter(|_| !in_headline);
+    engine
+        .chain(&state.action_error)
+        .chain(own)
+        .cloned()
+        .collect()
+}
+
+/// What this computer is doing for the mesh now: a word and a line.
+fn headline(state: &State) -> (&'static str, String) {
+    if state.starting {
+        // A first start can be fetching files: the status says how far it is.
+        let line = match state.status.as_str() {
+            "" | mesh_tray::status::STARTING => {
+                format!("Getting {} ready", mesh_tray::THIS_COMPUTER)
+            }
+            status => status.into(),
+        };
+        return ("Starting…", line);
+    }
     if state.busy {
-        return None;
+        return ("Applying…", "Mesh restarts with your change".into());
+    }
+    if state.stopped {
+        return ("Not running", state.error.clone().unwrap_or_default());
     }
     if !state.sharing {
-        return None;
+        return ("Not sharing", "Mesh uses models on other computers".into());
     }
-    let text = state.share_status.as_str();
-    if text.is_empty()
-        || matches!(text, "Sharing now" | "Sharing whenever Mesh runs")
-        || text.starts_with("Sharing enabled · serving")
-    {
-        None
-    } else {
-        Some(text.into())
+    if let Some(why) = state.share_status.strip_prefix("Paused: ") {
+        return ("Paused", why.into());
+    }
+    // The models offered are those this machine has room for, whatever is free
+    // right now.
+    if state.serving.is_none() && state.available_models.is_empty() {
+        return (
+            "Not sharing",
+            format!("No model fits {}", mesh_tray::THIS_COMPUTER),
+        );
+    }
+    match (state.activity, &state.serving) {
+        (Some(a), _) if a.active > 0 => {
+            let speed = a
+                .tps_tenths
+                .map(|t| format!(" · {}.{} tok/s", t / 10, t % 10))
+                .unwrap_or_default();
+            let s = if a.active == 1 { "" } else { "s" };
+            (
+                "Working",
+                format!("Answering {} request{s}{speed}", a.active),
+            )
+        }
+        (_, None) => ("Not sharing yet", "No model loaded yet".into()),
+        (Some(a), _) if a.completed > 0 => (
+            "Sharing",
+            format!("{} requests answered since launch", sats(a.completed)),
+        ),
+        _ => ("Sharing", "Ready for requests".into()),
     }
 }
 
@@ -260,17 +351,15 @@ fn model_choices(state: &State) -> Vec<(Option<String>, String)> {
     choices
 }
 
+/// The body of an unfolded section.
 fn card(palette: Palette, title: &'static str) -> Div {
     div()
         .flex()
         .flex_col()
         .gap_2()
-        .p_3()
-        .rounded_lg()
-        .bg(rgb(palette.card))
-        .when(!title.is_empty(), |d| {
-            d.child(div().text_xs().text_color(rgb(palette.muted)).child(title))
-        })
+        .px_5()
+        .pb_4()
+        .when(!title.is_empty(), |d| d.child(muted(palette, title)))
 }
 
 fn chip(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> Button {
@@ -281,201 +370,121 @@ fn chip(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool) -> Bu
         .when(!on, |b| b.ghost())
 }
 
+/// A one-off action; outlined, so it reads as a button and not as text.
+fn action(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Button {
+    Button::new(id).label(text).outline().small()
+}
+
 fn switch(id: &'static str, label: impl Into<SharedString>, on: bool) -> Switch {
     Switch::new(id).label(label.into()).checked(on)
 }
 
-fn logo() -> Div {
-    static IMAGE: std::sync::OnceLock<std::sync::Arc<RenderImage>> = std::sync::OnceLock::new();
-    let image = IMAGE.get_or_init(|| {
-        let mut bgra = include_bytes!("../../assets/mesh-jellyfish.rgba").to_vec();
-        for pixel in bgra.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
+/// A bundled alpha mask, painted in one colour.
+fn mask(alpha: &[u8], width: u32, color: u32) -> std::sync::Arc<RenderImage> {
+    let [_, r, g, b] = color.to_be_bytes();
+    let bgra = alpha.iter().flat_map(|a| [b, g, r, *a]).collect();
+    let height = alpha.len() as u32 / width;
+    let buffer = image::RgbaImage::from_raw(width, height, bgra).expect("bundled artwork");
+    std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
+}
+
+const ARMS: usize = 5;
+
+/// The middle of each arm in the 256-pixel mark, clockwise from the top. The
+/// border halfway between two of them runs through the gap between the arms.
+const ARM_CENTRES: [(i32, i32); ARMS] = [(126, 42), (199, 98), (174, 188), (83, 187), (54, 99)];
+
+/// Which arm of the 256-pixel mark a pixel belongs to: the nearest.
+fn arm_at(index: usize) -> usize {
+    let (x, y) = ((index % 256) as i32, (index / 256) as i32);
+    (0..ARMS)
+        .min_by_key(|arm| {
+            let (cx, cy) = ARM_CENTRES[*arm];
+            (x - cx).pow(2) + (y - cy).pow(2)
+        })
+        .unwrap_or(0)
+}
+
+/// How things move when they change: a quarter of a second, quick to start and
+/// soft to land. It reverses from where it is, and is skipped altogether when
+/// the system asks for reduced motion.
+fn smooth() -> Transition {
+    Transition::new(Duration::from_millis(250))
+        .easing(Easing::cubic_bezier(0.55, 0.55, 0., 1.).unwrap_or_default())
+}
+
+/// The opening, in seconds: a moment for the window itself to appear, then one
+/// arm after the other, each slow enough to be followed by eye.
+const OPENING_DELAY: f32 = 0.15;
+const ARM_EVERY: f32 = 0.14;
+const ARM_TRAVEL: f32 = 0.9;
+/// When every arm has arrived.
+const OPENING: f32 = OPENING_DELAY + ARM_EVERY * (ARMS - 1) as f32 + ARM_TRAVEL;
+
+/// How far along its way in an arm is (0 to 1), `t` seconds into the opening.
+fn arrival(t: f32, arm: usize) -> f32 {
+    let x = (t - OPENING_DELAY - arm as f32 * ARM_EVERY) / ARM_TRAVEL;
+    1. - (1. - x.clamp(0., 1.)).powi(4)
+}
+
+struct Artwork {
+    /// The five arms of the mark, clockwise from the top.
+    arms: [std::sync::Arc<RenderImage>; ARMS],
+    wordmark: std::sync::Arc<RenderImage>,
+}
+
+fn artwork(dark: bool) -> &'static Artwork {
+    static ART: [std::sync::OnceLock<Artwork>; 2] =
+        [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    ART[usize::from(dark)].get_or_init(|| {
+        let ink = Palette::new(dark).text;
+        Artwork {
+            arms: std::array::from_fn(|arm| {
+                let mark = include_bytes!("../../assets/mesh-mark.a8");
+                let alpha: Vec<u8> = (mark.iter().enumerate())
+                    .map(|(i, a)| if arm_at(i) == arm { *a } else { 0 })
+                    .collect();
+                mask(&alpha, 256, ink)
+            }),
+            wordmark: mask(include_bytes!("../../assets/mesh-wordmark.a8"), 232, ink),
         }
-        let buffer = image::RgbaImage::from_raw(32, 32, bgra).expect("bundled 32px logo");
-        std::sync::Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]))
-    });
-    div()
-        .flex_none()
-        .size(px(48.))
-        .child(img(image.clone()).size_full())
+    })
+}
+
+/// Seconds since the panel started, for the mark's pulse.
+fn clock() -> f32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f32()
 }
 
 fn accent_theme(cx: &mut App) {
     use gpui_kit::component::Theme;
     Theme::update(cx, |theme| {
-        theme.primary = rgb(0x2f6fed).into();
-        theme.primary_hover = rgb(0x245edb).into();
-        theme.primary_active = rgb(0x1d4fc0).into();
-        theme.primary_foreground = rgb(0xffffff).into();
-        theme.button_primary = theme.primary;
-        theme.button_primary_hover = theme.primary_hover;
-        theme.button_primary_active = theme.primary_active;
-        theme.button_primary_foreground = theme.primary_foreground;
-        theme.switch = theme.primary;
+        let p = Palette::new(theme.is_dark());
+        let (ink, paper) = (rgb(p.text), rgb(p.bg));
+        theme.background = paper.into();
+        theme.foreground = ink.into();
+        theme.muted_foreground = rgb(p.muted).into();
+        theme.border = rgb(p.line).into();
+        theme.input = rgb(p.control).into();
+        theme.ring = rgb(p.muted).into();
+        theme.primary = ink.into();
+        theme.primary_hover = ink.into();
+        theme.primary_active = ink.into();
+        theme.primary_foreground = paper.into();
+        theme.button_primary = ink.into();
+        theme.button_primary_hover = ink.into();
+        theme.button_primary_active = ink.into();
+        theme.button_primary_foreground = paper.into();
+        theme.popover = rgb(p.hover).into();
+        theme.popover_foreground = ink.into();
+        // `switch` is the track when off: it must not look like the on colour.
+        theme.switch = rgb(p.control).into();
+        theme.switch_thumb = paper.into();
     });
-}
-
-/// Approximate local sunrise/sunset in minutes since midnight (NOAA
-/// declination/hour-angle formula, no equation of time: within ~15 min).
-/// `None` in polar day/night.
-fn daylight(lat: f64, lon: f64) -> Option<(f64, f64)> {
-    use chrono::{Datelike, Offset};
-    let now = chrono::Local::now();
-    let day = f64::from(now.ordinal());
-    let tz = f64::from(now.offset().fix().local_minus_utc()) / 3600.0;
-    let decl = (23.44f64).to_radians() * ((360.0 / 365.0) * (day - 81.0)).to_radians().sin();
-    let cos_h = -lat.to_radians().tan() * decl.tan();
-    if !(-1.0..=1.0).contains(&cos_h) {
-        return None;
-    }
-    let half = cos_h.acos().to_degrees() / 15.0;
-    let noon = 12.0 - lon / 15.0 + tz;
-    let wrap = |h: f64| (h.rem_euclid(24.0)) * 60.0;
-    Some((wrap(noon - half), wrap(noon + half)))
-}
-
-fn in_span(m: f64, a: f64, b: f64) -> bool {
-    if a <= b {
-        (a..b).contains(&m)
-    } else {
-        m >= a || m < b
-    }
-}
-
-/// The day at a glance: a 24-hour strip shaded for daylight (when the
-/// location is typed), the chosen sharing hours, and the sun (or moon) at the
-/// current time riding an arc above it. Explanatory only; the tray decides.
-fn day_strip(
-    palette: Palette,
-    rules: &mesh_tray::share_rules::ShareRules,
-    sharing_now: bool,
-) -> Div {
-    const W: f32 = 456.;
-    const ARC: f32 = 34.;
-    const SLOTS: usize = 48;
-    let now = f64::from(mesh_tray::share_rules::local_minute());
-    let sun = rules.location.and_then(|l| daylight(l.lat, l.lon));
-    let (rise, set) = sun.unwrap_or((6.0 * 60.0, 18.0 * 60.0));
-    let up = in_span(now, rise, set);
-    let x = |m: f64| (m / 1440.0) as f32 * W;
-    // Height on the arc: a half sine across daylight, below the line at night.
-    let lift = |m: f64| {
-        let len = (set - rise).rem_euclid(1440.0).max(1.0);
-        let t = (m - rise).rem_euclid(1440.0) / len;
-        if t <= 1.0 {
-            (t * std::f64::consts::PI).sin() as f32
-        } else {
-            0.0
-        }
-    };
-    let mut arc = div().relative().w(px(W)).h(px(ARC + 12.));
-    for i in 0..=36 {
-        let m = rise + (set - rise).rem_euclid(1440.0) * f64::from(i) / 36.0;
-        arc = arc.child(
-            div()
-                .absolute()
-                .left(px(x(m.rem_euclid(1440.0)) - 1.))
-                .top(px(ARC + 6. - lift(m.rem_euclid(1440.0)) * ARC))
-                .size(px(2.))
-                .rounded_full()
-                .bg(rgba(0xf5b94255)),
-        );
-    }
-    let (dot, glow) = if up {
-        (palette.sun, 0xf5b94233)
-    } else {
-        (0xc9cfd8, 0xc9cfd822)
-    };
-    let top = ARC + 6. - lift(now) * ARC;
-    arc = arc
-        .child(
-            div()
-                .absolute()
-                .left(px(x(now) - 9.))
-                .top(px(top - 8.))
-                .size(px(18.))
-                .rounded_full()
-                .bg(rgba(glow)),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(x(now) - 5.))
-                .top(px(top - 4.))
-                .size(px(10.))
-                .rounded_full()
-                .bg(rgb(dot)),
-        );
-
-    let mut bar = div()
-        .relative()
-        .flex()
-        .w(px(W))
-        .h(px(10.))
-        .rounded_md()
-        .overflow_hidden();
-    for i in 0..SLOTS {
-        let m = (i as f64 + 0.5) * 1440.0 / SLOTS as f64;
-        let mut c = if sun.is_some() && in_span(m, rise, set) {
-            palette.day
-        } else {
-            palette.night
-        };
-        if rules.hours_on && rules.hours.contains(m as u16) {
-            c = if sharing_now {
-                palette.accent
-            } else {
-                0x2a4170
-            };
-        }
-        bar = bar.child(div().flex_1().h_full().bg(rgb(c)));
-    }
-    bar = bar.child(
-        div()
-            .absolute()
-            .left(px(x(now) - 1.))
-            .top_0()
-            .w(px(2.))
-            .h_full()
-            .bg(rgb(0xffffff)),
-    );
-
-    let ticks = div().flex().justify_between().w(px(W)).children(
-        ["00", "06", "12", "18", "24"]
-            .map(|t| div().text_xs().text_color(rgb(palette.muted)).child(t)),
-    );
-    let fmt = |m: f64| format!("{:02}:{:02}", (m as u32 / 60) % 24, m as u32 % 60);
-    let legend = match sun {
-        Some(_) => format!("Sunrise {} · sunset {} (approx.)", fmt(rise), fmt(set)),
-        None if rules.location.is_some() => "No sunrise or sunset today".into(),
-        None => "Approximate daylight".into(),
-    };
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(arc)
-        .child(bar)
-        .child(ticks)
-        .child(
-            div()
-                .flex()
-                .gap_3()
-                .text_xs()
-                .text_color(rgb(palette.muted))
-                .child(legend)
-                .when(rules.hours_on, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(div().size(px(8.)).rounded_sm().bg(rgb(palette.accent)))
-                            .child(format!("Sharing {}", rules.hours.label())),
-                    )
-                }),
-        )
 }
 
 fn muted(palette: Palette, text: impl Into<SharedString>) -> Div {
@@ -495,6 +504,13 @@ fn usd(n: u64, st: &State) -> String {
 /// Move a minute-of-day by `delta` hours, wrapping at midnight.
 fn shift(minute: u16, delta: i32) -> u16 {
     (i32::from(minute) + delta * 60).rem_euclid(1440) as u16
+}
+
+/// What a screen reader says for one step of the sharing window.
+fn step_name(which: &str, now: &str, delta: i32) -> String {
+    let end = if which == "start" { "From" } else { "To" };
+    let way = if delta < 0 { "earlier" } else { "later" };
+    format!("{end} {now}, one hour {way}")
 }
 
 /// "From − 10:00 +   To − 15:00 +": steps the sharing window an hour at a time.
@@ -523,9 +539,17 @@ fn hours_editor(
             .items_center()
             .gap_1()
             .child(muted(palette, if which == "start" { "From" } else { "To" }))
-            .child(chip((which, 0usize), "−", false).on_click(cx.listener(step(-1))))
+            .child(
+                action((which, 0usize), "−")
+                    .accessibility_label(step_name(which, &fmt(value), -1))
+                    .on_click(cx.listener(step(-1))),
+            )
             .child(div().w(px(44.)).flex().justify_center().child(fmt(value)))
-            .child(chip((which, 1usize), "+", false).on_click(cx.listener(step(1))))
+            .child(
+                action((which, 1usize), "+")
+                    .accessibility_label(step_name(which, &fmt(value), 1))
+                    .on_click(cx.listener(step(1))),
+            )
     };
     div()
         .flex()
@@ -534,173 +558,57 @@ fn hours_editor(
         .child(stepper("end", h.end, cx))
 }
 
-/// A collapsible section header ("TITLE   summary   Show ▾").
+/// What a screen reader says for a section's header.
+fn fold_name(title: &str, now: &str, open: bool) -> String {
+    let state = if open { "expanded" } else { "collapsed" };
+    [title, now, state]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A folded section's header: title, what it is set to, and a chevron.
 fn fold(
     palette: Palette,
     id: &'static str,
     title: &'static str,
     open: bool,
-    summary: Option<Div>,
+    now: String,
 ) -> Button {
     Button::new(id)
         .ghost()
         .w_full()
-        .accessibility_label(format!(
-            "{title}, {}",
-            if open { "expanded" } else { "collapsed" }
-        ))
+        .h(ROW)
+        .px_0()
+        .rounded_none()
+        .accessibility_label(fold_name(title, &now, open))
         .child(
-            div()
-                .flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .text_color(rgb(palette.muted))
-                .child(title)
-                .child(div().flex_1().children(summary))
-                .child(if open { "Hide ▴" } else { "Show ▾" }),
+            row(title).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_color(rgb(palette.muted))
+                    .child(now)
+                    .child(if open { "▴" } else { "▾" }),
+            ),
         )
 }
 
-/// 3×5 dot font for the activity display (after the Buzz compute widget).
-fn glyph(c: char) -> &'static str {
-    match c {
-        'D' => "110101101101110",
-        'E' => "111100110100111",
-        'G' => "111100101101111",
-        'I' => "111010010010111",
-        'K' => "101101110101101",
-        'L' => "100100100100111",
-        'N' => "110101101101101",
-        'O' => "111101101101111",
-        'R' => "110101110101101",
-        'S' => "111100111001111",
-        'V' => "101101101101010",
-        'W' => "101101101111111",
-        _ => "000000000000000",
-    }
-}
+const ROW: Pixels = px(46.);
 
-/// Seconds since the panel started, for animation phase.
-fn clock() -> f32 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_secs_f32()
-}
-
-/// A small dot-matrix display: the word in lit dots on a faint grid. While
-/// `live`, a bright band sweeps across the letters and the grid twinkles;
-/// otherwise it sits still (no motion that implies work is happening).
-fn dot_matrix(word: &str, color: u32, background: u32, live: bool) -> Div {
-    const COLS: usize = 33;
-    const ROWS: usize = 7;
-    let mut lit = [[false; COLS]; ROWS];
-    let width = (word.chars().count() * 4).saturating_sub(1);
-    let x0 = COLS.saturating_sub(width) / 2;
-    for (i, c) in word.chars().enumerate() {
-        for (k, b) in glyph(c).bytes().enumerate() {
-            let (x, y) = (x0 + i * 4 + k % 3, 1 + k / 3);
-            if b == b'1' && x < COLS {
-                lit[y][x] = true;
-            }
-        }
-    }
-    let t = clock();
-    let sweep = (t * 14.0) % (COLS as f32 + 12.0) - 6.0;
-    let (r, g, b) = (
-        (color >> 16) as f32,
-        ((color >> 8) & 0xff) as f32,
-        (color & 0xff) as f32,
-    );
-    let dot = |x: usize, y: usize| -> u32 {
-        let a = if lit[y][x] {
-            if live {
-                let d = (x as f32 - sweep).abs();
-                0.55 + 0.45 * (1.0 - (d / 4.0).min(1.0))
-            } else {
-                0.8
-            }
-        } else if live {
-            // Cheap per-dot hash: a slow, sparse twinkle on the background.
-            let h = ((x * 73 + y * 151) % 97) as f32;
-            let w = ((t * 1.3 + h).sin() * 0.5 + 0.5).powi(12);
-            0.07 + 0.25 * w
-        } else {
-            0.07
-        };
-        let mix = |c: f32, bg: f32| (bg + (c - bg) * a) as u32;
-        (mix(r, (background >> 16) as f32) << 16)
-            | (mix(g, ((background >> 8) & 0xff) as f32) << 8)
-            | mix(b, (background & 0xff) as f32)
-    };
+/// One line of the list: a title, then its control on the right.
+fn row(title: &'static str) -> Div {
     div()
         .flex()
-        .flex_col()
+        .w_full()
+        .h(ROW)
+        .px_5()
         .items_center()
-        .gap(px(2.))
-        .py_1()
-        .children((0..ROWS).map(|y| {
-            div()
-                .flex()
-                .gap(px(2.))
-                .children((0..COLS).map(|x| div().size(px(3.)).rounded_full().bg(rgb(dot(x, y)))))
-        }))
-}
-
-/// Live inference on this node: a quiet card, lit while requests are running.
-fn activity_card(palette: Palette, a: mesh_tray::status::Activity, served: bool) -> Div {
-    let live = a.active > 0;
-    let (word, color) = if live {
-        ("WORKING", 0x3ccf7a)
-    } else if served {
-        ("SERVED", 0x5aa0ff)
-    } else {
-        ("IDLE", palette.muted)
-    };
-    let speed = a
-        .tps_tenths
-        .map(|t| format!(" · {}.{} tok/s", t / 10, t % 10))
-        .unwrap_or_default();
-    let now = if live {
-        format!(
-            "Running {} request{} now{speed}",
-            a.active,
-            if a.active == 1 { "" } else { "s" }
-        )
-    } else {
-        format!("Idle{speed}")
-    };
-    card(palette, "")
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(dot_matrix(word, color, palette.card, live || served))
-                .child(now),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_x_3()
-                .gap_y_1()
-                .child(muted(
-                    palette,
-                    format!(
-                        "{} tokens · {} requests since launch",
-                        sats(a.output_tokens),
-                        sats(a.completed)
-                    ),
-                ))
-                .child(muted(
-                    palette,
-                    format!("{} peers · {} sharing", a.peers, a.serving_peers),
-                )),
-        )
+        .justify_between()
+        .gap_3()
+        .child(title)
 }
 
 fn sats(n: u64) -> String {
@@ -731,25 +639,6 @@ impl Render for Panel {
         };
         let palette = Palette::new(dark);
         let st = self.state.clone();
-        if let Some(a) = st.activity {
-            // First reading only sets the baseline, so opening doesn't flash.
-            if self.served.1.is_none() {
-                self.served = (
-                    a.completed,
-                    Some(std::time::Instant::now() - Duration::from_secs(60)),
-                );
-            } else if a.completed > self.served.0 {
-                self.served = (a.completed, Some(std::time::Instant::now()));
-            }
-        }
-        let served = self
-            .served
-            .1
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(3));
-        let live = st.activity.is_some_and(|a| a.active > 0);
-        if self.activity && (live || served) {
-            window.request_animation_frame();
-        }
         let saved_private = !self.state.public;
         // Show the pick at once; drop it once saved, or after the confirm
         // dialog has had time to be answered (cancel reverts).
@@ -763,114 +652,89 @@ impl Render for Panel {
         let rules = st.rules.clone();
         let model = self.model();
 
+        let art = artwork(dark);
         let header = div()
-            .flex_1()
-            .min_w_0()
             .flex()
             .items_center()
-            .gap_3()
-            .child(logo())
+            .justify_between()
+            .gap_4()
+            .px_5()
+            .pt(px(if cfg!(target_os = "macos") { 40. } else { 18. }))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(div().text_lg().child("Mesh"))
-                    .min_w_0()
-                    .flex_1()
-                    .child(muted(palette, st.status.clone()).w_full().truncate()),
+                img(art.wordmark.clone())
+                    .flex_none()
+                    .h(px(18.))
+                    .w(px(18. * 232. / 48.)),
+            )
+            .child(
+                // The headline gives the reason in full.
+                muted(
+                    palette,
+                    if st.stopped || st.starting {
+                        String::new()
+                    } else {
+                        st.status.clone()
+                    },
+                )
+                .min_w_0()
+                .flex_1()
+                .text_right()
+                .truncate(),
             );
 
-        let mut network = card(palette, "").child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child("Network")
-                .child(
-                    ButtonGroup::new("network-mode")
-                        .bg(rgb(palette.idle))
-                        .rounded_md()
-                        .compact()
-                        .small()
-                        .disabled(st.busy || switching)
-                        .child(chip("public", "Public", !private))
-                        .child(chip("private", "Private", private))
-                        .on_click(cx.listener(|p, selected: &Vec<usize>, _, cx| {
-                            if let Some(index) = selected.first() {
-                                p.pick(*index == 1, cx);
-                            }
-                        })),
-                )
-                .when(switching, |d| d.child(muted(palette, "Switching…"))),
+        let mut network = div().flex().flex_col().child(
+            row("Network").child(
+                ButtonGroup::new("network-mode")
+                    .bg(rgb(palette.line))
+                    .rounded_md()
+                    .compact()
+                    .small()
+                    .disabled(st.busy || switching)
+                    .child(chip("public", "Public", !private))
+                    .child(chip("private", "Private", private))
+                    .on_click(cx.listener(|p, selected: &Vec<usize>, _, cx| {
+                        if let Some(index) = selected.first() {
+                            p.pick(*index == 1, cx);
+                        }
+                    })),
+            ),
         );
         if private && !switching {
             network = network.child(
                 div()
                     .flex()
                     .gap_2()
+                    .px_5()
+                    .pb_4()
                     .child(
-                        chip("invite", "Invite someone…", false)
+                        action("invite", "Invite someone…")
                             .on_click(cx.listener(|p, _, _, cx| p.act("invite", cx))),
                     )
                     .child(
-                        chip("join", "Join with an invite…", false)
+                        action("join", "Join with an invite…")
                             .on_click(cx.listener(|p, _, _, cx| p.act("join", cx))),
                     ),
             );
         }
 
-        let share = card(palette, "")
+        let rules_card = card(palette, "")
             .child(
-                switch("compute", "Share compute", st.sharing)
-                    .disabled(st.busy)
-                    .on_click(cx.listener(|p, _, _, cx| p.act("compute", cx))),
-            )
-            .when_some(sharing_notice(&st), |d, notice| {
-                d.child(muted(palette, notice))
-            })
-            .child(day_strip(
-                palette,
-                &rules,
-                st.sharing && !st.share_status.starts_with("Paused"),
-            ))
-            .child(
-                switch("spare", "Share only when sunny", rules.spare_power)
-                    .on_click(cx.listener(|p, _, _, cx| p.act("share:spare", cx))),
-            )
-            .when(rules.spare_power, |d| {
-                let loc = match rules.location {
-                    Some(l) => format!("Location {:.2}, {:.2} · change…", l.lat, l.lon),
-                    None => "Location from your IP address · change…".into(),
-                };
-                d.child(
-                    div()
-                        .id("location")
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(rgb(palette.accent))
-                        .child(loc)
-                        .on_click(cx.listener(|p, _, _, cx| p.act("share:location", cx))),
-                )
-            })
-            .child(
-                switch(
-                    "hours",
-                    format!("Share between {}", rules.hours.label()),
-                    rules.hours_on,
-                )
-                .on_click(cx.listener(|p, _, _, cx| p.act("share:hours", cx))),
+                switch("hours", "Only at certain hours", rules.hours_on)
+                    .on_click(cx.listener(|p, _, _, cx| p.act("share:hours", cx))),
             )
             .when(rules.hours_on, |d| {
                 d.child(hours_editor(palette, rules.hours, cx))
             })
-            .child(
-                switch(
-                    "yield",
-                    "Pause when this Mac is busy (memory or heat)",
-                    rules.yield_busy,
+            .when(mesh_tray::pressure::SUPPORTED, |d| {
+                d.child(
+                    switch(
+                        "yield",
+                        format!("Pause when {} is busy", mesh_tray::THIS_COMPUTER),
+                        rules.yield_busy,
+                    )
+                    .on_click(cx.listener(|p, _, _, cx| p.act("share:yield", cx))),
                 )
-                .on_click(cx.listener(|p, _, _, cx| p.act("share:yield", cx))),
-            );
+            });
 
         let choices = model_choices(&st);
         let selected = self.app.model.clone();
@@ -887,43 +751,146 @@ impl Render for Panel {
                 )
             });
         let panel = cx.entity().downgrade();
-        let model_card = card(palette, "")
+        let picker = Button::new("model-picker")
+            .ghost()
+            .small()
+            .label(format!("{label} ▾"))
+            .accessibility_label(format!("Model, {label}"))
+            .disabled(st.busy)
+            .dropdown_menu(move |mut menu, _, _| {
+                for (value, label) in &choices {
+                    let panel = panel.clone();
+                    let value = value.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(value == selected)
+                            .on_click(move |_, _, cx| {
+                                let _ = panel
+                                    .update(cx, |p, cx| p.edit(|a| a.model = value.clone(), cx));
+                            }),
+                    );
+                }
+                menu
+            });
+        let (title, line) = headline(&st);
+        let warning = if self.preview {
+            palette.muted
+        } else if dark {
+            0xff8585
+        } else {
+            0xb42318
+        };
+        // The mark is the state: lit while sharing, dim when not, and a slow
+        // pulse only while requests are running or Mesh is restarting.
+        let pulses = matches!(title, "Working" | "Starting…" | "Applying…") && !cx.reduce_motion();
+        let lit = pulses || title == "Sharing" || title == "Working";
+        let lit = transition("lit", if lit { 1. } else { 0.22 }, smooth(), window, cx);
+        let pulse = transition("pulse", f32::from(pulses), smooth(), window, cx);
+        if pulse > 0. {
+            window.request_animation_frame();
+        }
+        let glow = lit * (1. - pulse * 0.3 * (1. - (clock() * 2.6).cos()));
+        let big = |b: Button| b.large().flex_1().h(px(42.)).rounded(px(10.));
+        let toggle = |id, text, primary: bool| {
+            big(Button::new(id).label(text))
+                .map(|b| if primary { b.primary() } else { b.outline() })
+        };
+        // An open section needs the room more than the mark does: 0 is roomy,
+        // 1 is compact, and the panel glides between the two.
+        let compact = f32::from(self.open.is_some());
+        let compact = transition("compact", compact, smooth(), window, cx);
+        let between = |roomy: f32, tight: f32| px(roomy + (tight - roomy) * compact);
+        let mark = between(104., 48.);
+        // The arms come together when the panel opens or sharing starts: the
+        // computers of a mesh joining up.
+        let opened = self.opened.get_or_insert_with(std::time::Instant::now);
+        let opening = if cx.reduce_motion() {
+            OPENING
+        } else {
+            opened.elapsed().as_secs_f32()
+        };
+        if opening < OPENING {
+            window.request_animation_frame();
+        }
+        let hero = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px_5()
+            .pt(between(30., 14.))
+            .pb(between(26., 18.))
+            .child(
+                div()
+                    .relative()
+                    .size(mark)
+                    .children(art.arms.iter().enumerate().map(|(i, arm)| {
+                        let there = arrival(opening, i);
+                        let away = mark * ((1. - there) * 0.27);
+                        let angle = std::f32::consts::TAU * i as f32 / ARMS as f32;
+                        img(arm.clone())
+                            .absolute()
+                            .left(away * angle.sin())
+                            .top(away * -angle.cos())
+                            .size(mark)
+                            .opacity(glow * there)
+                    })),
+            )
+            .child(
+                div()
+                    .pt(between(18., 8.))
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(2.))
+                    .text_center()
+                    .text_color(rgb(palette.muted))
+                    .child(line),
+            )
+            // Up here because the end of the list is out of sight.
+            .children(errors(&st, self.error.as_ref()).into_iter().map(|e| {
+                div()
+                    .w_full()
+                    .pt(px(8.))
+                    .text_center()
+                    .text_color(rgb(warning))
+                    .child(e)
+            }))
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .w_full()
                     .gap_2()
-                    .child("Model")
+                    .pt(between(22., 14.))
+                    // The filled button is the likely next step.
                     .child(
-                        Button::new("model-picker")
-                            .ghost()
-                            .small()
-                            .label(label)
-                            .icon(gpui_kit::component::IconName::ChevronDown)
-                            .accessibility_label("Model, choose automatic or a specific model")
-                            .disabled(st.busy)
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for (value, label) in &choices {
-                                    let panel = panel.clone();
-                                    let value = value.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(label.clone())
-                                            .checked(value == selected)
-                                            .on_click(move |_, _, cx| {
-                                                let _ = panel.update(cx, |p, cx| {
-                                                    p.edit(|a| a.model = value.clone(), cx)
-                                                });
-                                            }),
-                                    );
-                                }
-                                menu
-                            }),
+                        toggle("chat", "Open chat", st.sharing)
+                            .on_click(cx.listener(|p, _, _, cx| p.act("chat", cx))),
+                    )
+                    .child(
+                        toggle(
+                            "compute",
+                            if st.sharing {
+                                "Stop sharing"
+                            } else if cfg!(target_os = "macos") {
+                                "Share this Mac"
+                            } else if cfg!(windows) {
+                                "Share this PC"
+                            } else {
+                                "Share this computer"
+                            },
+                            !st.sharing,
+                        )
+                        .disabled(st.busy)
+                        .on_click(cx.listener(|p, _, _, cx| p.act("compute", cx))),
                     ),
-            )
-            .when(model.is_none(), |d| {
-                d.child(muted(palette, "Too small to share a model"))
-            });
+            );
+        let model_row = st
+            .sharing
+            .then(|| row("Model").child(div().mr(px(-8.)).child(picker)));
 
         let earn = model.filter(|_| !private).map(|m| {
             let price = self.app.price_for(m);
@@ -956,7 +923,7 @@ impl Render for Panel {
                 })),
             );
             c = match price {
-                None => c.child(muted(palette, "Free")),
+                None => c,
                 Some(pr) => c
                     .child(div().child(format!(
                         "{} sats in{} · {} sats out{}, per 1M tokens",
@@ -971,25 +938,23 @@ impl Render for Panel {
                             .gap_2()
                             .children([("half", "Lower", 0.5f64), ("double", "Higher", 2.0)].map(
                                 |(id, text, f)| {
-                                    chip(id, text, false).on_click(cx.listener(
-                                        move |p, _, _, cx| {
-                                            let Some(b) = base else { return };
-                                            let s = |v: u64| ((v as f64 * f).round() as u64).max(1);
-                                            set(
-                                                p,
-                                                Price {
-                                                    input_sats: s(b.input_sats),
-                                                    output_sats: s(b.output_sats),
-                                                },
-                                                cx,
-                                            )
-                                        },
-                                    ))
+                                    action(id, text).on_click(cx.listener(move |p, _, _, cx| {
+                                        let Some(b) = base else { return };
+                                        let s = |v: u64| ((v as f64 * f).round() as u64).max(1);
+                                        set(
+                                            p,
+                                            Price {
+                                                input_sats: s(b.input_sats),
+                                                output_sats: s(b.output_sats),
+                                            },
+                                            cx,
+                                        )
+                                    }))
                                 },
                             ))
                             .when_some(suggested.filter(|s| Some(*s) != price), |d, sug| {
                                 d.child(
-                                    chip("suggested", "Suggested", false)
+                                    action("suggested", "Suggested")
                                         .on_click(cx.listener(move |p, _, _, cx| set(p, sug, cx))),
                                 )
                             }),
@@ -998,7 +963,20 @@ impl Render for Panel {
             c
         });
 
-        let pay = (!private).then(|| self.spending_card(palette, window, cx));
+        let open = self.open;
+        let shown = [
+            (Section::Rules, "rules-open"),
+            (Section::Agent, "agent-open"),
+            (Section::Payments, "payments-open"),
+            (Section::Advanced, "advanced-open"),
+        ]
+        .map(|(s, id)| {
+            let target = f32::from(open == Some(s));
+            transition(id, target, smooth(), window, cx)
+        });
+        // Kept until the section has finished folding.
+        let pay = (!private && shown[Section::Payments as usize] > 0.)
+            .then(|| self.spending_card(palette, window, cx));
 
         let api_port = st.api_port;
         let model_id = st.model_id.clone();
@@ -1006,7 +984,7 @@ impl Render for Panel {
             .copied
             .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
             .map(|(w, _)| w);
-        let agent_card = card(palette, "Local API")
+        let agent_card = card(palette, "")
             .child(div().child(format!(
                 "OpenAI-compatible API: {}",
                 mesh_tray::agent_setup::endpoint(api_port)
@@ -1028,14 +1006,14 @@ impl Render for Panel {
                         chip("launch-pi", "Open Pi…", true)
                             .on_click(cx.listener(|p, _, _, cx| p.act("pi", cx))),
                     ))
-                    .child(chip("copy-prompt", "Copy setup prompt", false).on_click(cx.listener({
+                    .child(action("copy-prompt", "Copy setup prompt").on_click(cx.listener({
                         let model_id = model_id.clone();
                         move |p, _, _, cx| {
                             let text = mesh_tray::agent_setup::prompt(api_port, model_id.as_deref());
                             p.copy("prompt", text, cx)
                         }
                     })))
-                    .child(chip("copy-url", "Copy endpoint", false).on_click(cx.listener(
+                    .child(action("copy-url", "Copy endpoint").on_click(cx.listener(
                         move |p, _, _, cx| {
                             p.copy("endpoint", mesh_tray::agent_setup::endpoint(api_port), cx)
                         },
@@ -1046,86 +1024,97 @@ impl Render for Panel {
                 None => "Paste the prompt into goose, pi or any agent: it sets itself up, keeps your existing providers, and checks with one request.".into(),
             }));
 
+        let advanced_card = (shown[Section::Advanced as usize] > 0.)
+            .then(|| self.advanced_card(palette, window, cx));
+
+        let rules_now = if rules.hours_on {
+            rules.hours.label()
+        } else {
+            "Any time".into()
+        };
+        let price_now = match model.and_then(|m| self.app.price_for(m)) {
+            Some(_) => "Charging",
+            None => "Free",
+        };
+        let item = || div().border_t_1().border_color(rgb(palette.line));
+        let mut lines: Vec<Div> = model_row.map(|r| item().child(r)).into_iter().collect();
+        lines.push(item().child(network));
+        let mut unfolding = None;
+        let mut section = |s: Section, id, title, now: String, body: Vec<Div>| {
+            let is_open = open == Some(s);
+            let shown = shown[s as usize];
+            let header =
+                fold(palette, id, title, is_open, now).on_click(cx.listener(move |p, _, _, cx| {
+                    p.open = (p.open != Some(s)).then_some(s);
+                    p.follow = 3;
+                    cx.notify();
+                }));
+            if is_open {
+                // The hero comes first in the scrolled column.
+                unfolding = Some((lines.len() + 1, shown));
+            }
+            lines.push(item().child(header).when(shown > 0., |d| {
+                let body = div().flex().flex_col().opacity(shown).children(body);
+                d.child(MotionReveal::new(
+                    ("body", s as usize),
+                    shown,
+                    body.into_any_element(),
+                ))
+            }));
+        };
+        section(
+            Section::Rules,
+            "rules",
+            "When to share",
+            rules_now,
+            vec![rules_card],
+        );
+        section(
+            Section::Agent,
+            "agent",
+            "Use with your agent",
+            String::new(),
+            vec![agent_card],
+        );
+        if !private {
+            section(
+                Section::Payments,
+                "payments",
+                "Payments",
+                price_now.into(),
+                earn.into_iter().chain(pay).collect(),
+            );
+        }
+        section(
+            Section::Advanced,
+            "advanced",
+            "Advanced",
+            String::new(),
+            advanced_card.into_iter().collect(),
+        );
+
+        // The window keeps it: panel state is loaded on another thread.
+        let scroll = window.use_keyed_state("scroll", cx, |_, _| ScrollHandle::new());
+        let scroll = scroll.read(cx).clone();
+        if let Some((line, shown)) = unfolding.filter(|_| self.follow > 0) {
+            keep_in_view(&scroll, line);
+            if shown >= 1. {
+                self.follow -= 1;
+            }
+            window.request_animation_frame();
+        }
+
         let content = div()
             .id("panel")
+            .track_scroll(&scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
-            .bg(rgb(palette.bg))
-            .text_color(rgb(palette.text))
             .text_sm()
-            .child(network)
-            .child(share)
-            .child(model_card)
-            .when_some(st.activity, |d, a| {
-                let summary = div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(div().size(px(6.)).rounded_full().bg(rgb(if live { 0x3ccf7a } else { palette.idle })))
-                    .child(if live {
-                        format!("{} running", a.active)
-                    } else {
-                        "Idle".into()
-                    });
-                d.child(fold(palette, "activity", "Activity", self.activity, Some(summary)).on_click(
-                    cx.listener(|p, _, _, cx| {
-                        p.activity = !p.activity;
-                        cx.notify();
-                    }),
-                ))
-                .when(self.activity, |d| d.child(activity_card(palette, a, served)))
-            })
-            .child(
-                fold(palette, "agent", "Use with your agent", self.agent, None)
-                    .on_click(cx.listener(|p, _, _, cx| {
-                        p.agent = !p.agent;
-                        cx.notify();
-                    })),
-            )
-            .when(self.agent, |d| d.child(agent_card))
-            .when(earn.is_some() || pay.is_some(), |d| {
-                d.child(
-                    fold(palette, "more", "Earn for hosting and Pay for models", self.more, None)
-                        .on_click(cx.listener(|p, _, _, cx| {
-                            p.more = !p.more;
-                            cx.notify();
-                        })),
-                )
-            })
-            .when(self.more, |d| d.children(earn).children(pay))
-            .child(fold(palette, "advanced", "Advanced", self.advanced, None).on_click(cx.listener(
-                |p, _, _, cx| {
-                    p.advanced = !p.advanced;
-                    cx.notify();
-                },
-            )))
-            .when(self.advanced, |d| {
-                d.child(
-                    card(palette, "Advanced")
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(chip("console", "Open console", false).on_click(
-                                    cx.listener(|p, _, _, cx| p.act("console", cx)),
-                                ))
-                                .child(chip("reset", "Reset…", false).on_click(
-                                    cx.listener(|p, _, _, cx| p.act("reset", cx)),
-                                )),
-                        )
-                        .child(muted(palette,
-                            "Console opens the engine web console. Reset restores default settings (it asks first; wallet funds and models are kept).",
-                        )),
-                )
-            })
-            .when_some(self.error.clone().or(st.error), |d, e| {
-                d.child(div().text_color(rgb(if self.preview { palette.muted } else if dark { 0xff8585 } else { 0xb42318 })).child(e))
-            })
+            .child(hero)
+            .children(lines)
             .into_any_element();
         div()
             .size_full()
@@ -1133,21 +1122,23 @@ impl Render for Panel {
             .flex_col()
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.text))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .p_4()
-                    .pt(px(36.))
-                    .child(header)
-                    .child(
-                        chip("chat", "Chat", true)
-                            .flex_shrink_0()
-                            .on_click(cx.listener(|p, _, _, cx| p.act("chat", cx))),
-                    ),
-            )
+            .child(header)
             .child(content)
+    }
+}
+
+/// Scroll just enough to show the whole of `line`, never past its own title.
+fn keep_in_view(scroll: &ScrollHandle, line: usize) {
+    let Some(item) = scroll.bounds_for_item(line) else {
+        return;
+    };
+    let (view, mut offset) = (scroll.bounds(), scroll.offset());
+    let hidden = item.bottom() + offset.y - view.bottom();
+    let above = item.top() + offset.y - view.top();
+    let step = hidden.min(above);
+    if step > px(0.) {
+        offset.y -= step;
+        scroll.set_offset(offset);
     }
 }
 
@@ -1183,12 +1174,13 @@ fn main() {
     };
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
-        let bounds = Bounds::centered(None, size(px(520.), px(800.)), cx);
+        let bounds = Bounds::centered(None, size(px(420.), px(640.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some("Mesh".into()),
-                appears_transparent: true,
+                // Windows drops its close button with a transparent title bar.
+                appears_transparent: cfg!(target_os = "macos"),
                 ..Default::default()
             }),
             kind: WindowKind::Normal,
@@ -1208,8 +1200,11 @@ fn main() {
                 }
             }
             accent_theme(cx);
-            w.observe_window_appearance(|w, cx| {
-                Theme::sync_system_appearance(Some(w), cx);
+            let fixed = preview && std::env::var_os("MESH_PANEL_PREVIEW_THEME").is_some();
+            w.observe_window_appearance(move |w, cx| {
+                if !fixed {
+                    Theme::sync_system_appearance(Some(w), cx);
+                }
                 accent_theme(cx);
                 cx.refresh_windows();
             })
@@ -1253,9 +1248,13 @@ fn main() {
             if view
                 .update(cx, |p, cx| {
                     let changed = p.state != next.state;
+                    if next.state.sharing && !p.state.sharing {
+                        p.opened = None;
+                    }
                     p.state = next.state;
                     p.app = next.app;
                     p.auto = next.auto;
+                    p.error = still_true(p.error.take(), p.state.busy);
                     if changed || p.copied.is_some() {
                         cx.notify();
                     }
@@ -1302,7 +1301,7 @@ fn capture_preview(output: &str) {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Default::default(),
-                        size: size(px(520.), px(800.)),
+                        size: size(px(420.), px(640.)),
                     })),
                     focus: false,
                     show: false,
@@ -1323,32 +1322,150 @@ fn capture_preview(output: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{model_choices, sharing_notice, State, LADDER};
+    use super::{
+        arm_at, arrival, errors, fold_name, headline, model_choices, step_name, still_true,
+        Palette, State, ARMS, BUSY, LADDER, OPENING,
+    };
 
     #[test]
-    fn sharing_only_explains_exceptional_states() {
+    fn controls_stand_out_from_the_background() {
+        fn luminance(color: u32) -> f64 {
+            let channel = |shift: u32| {
+                let value = f64::from(color >> shift & 0xff) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        for dark in [true, false] {
+            let p = Palette::new(dark);
+            let (a, b) = (luminance(p.control), luminance(p.bg));
+            let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+            assert!(ratio >= 3.0, "{ratio:.2} with dark = {dark}");
+        }
+    }
+
+    #[test]
+    fn mark_splits_between_its_arms_and_ends_whole() {
+        let mark = include_bytes!("../../assets/mesh-mark.a8");
+        for i in (0..mark.len()).filter(|i| i % 256 != 255 && i / 256 != 255) {
+            for next in [i + 1, i + 256] {
+                // No border may run through ink.
+                assert!(arm_at(i) == arm_at(next) || mark[i].min(mark[next]) < 16);
+            }
+        }
+        for arm in 0..ARMS {
+            assert_eq!(arrival(0., arm), 0.);
+            assert_eq!(arrival(OPENING, arm), 1.);
+        }
+    }
+
+    #[test]
+    fn headline_says_what_is_happening() {
         let mut state = State {
-            sharing: false,
             share_status: "Sharing is off".into(),
+            serving: Some("Gemma 4 12B".into()),
             ..Default::default()
         };
-        assert_eq!(sharing_notice(&state), None);
+        assert_eq!(headline(&state).0, "Not sharing");
         state.sharing = true;
-        for status in ["Sharing now", "Sharing whenever Mesh runs", ""] {
-            state.share_status = status.into();
-            assert_eq!(sharing_notice(&state), None);
-        }
-        for status in [
-            "Paused: outside 10:00–15:00",
-            "Sharing: sunshine unknown (checking weather)",
-        ] {
-            state.share_status = status.into();
-            assert_eq!(sharing_notice(&state).as_deref(), Some(status));
-        }
+        state.share_status = "Sharing now".into();
+        assert_eq!(headline(&state), ("Sharing", "Ready for requests".into()));
+        let mut activity = mesh_tray::status::Activity {
+            completed: 1_200,
+            ..Default::default()
+        };
+        state.activity = Some(activity);
+        assert_eq!(headline(&state).1, "1,200 requests answered since launch");
+        activity.active = 2;
+        activity.tps_tenths = Some(123);
+        state.activity = Some(activity);
+        assert_eq!(
+            headline(&state),
+            ("Working", "Answering 2 requests · 12.3 tok/s".into())
+        );
+        // A pause explains itself, even while a last request finishes.
+        state.share_status = "Paused: outside 10:00–15:00".into();
+        assert_eq!(headline(&state), ("Paused", "outside 10:00–15:00".into()));
+        // The switch says share, but no engine runs to do it.
+        state.stopped = true;
+        state.error = Some("Port 3232 is already in use.".into());
+        assert_eq!(
+            headline(&state),
+            ("Not running", "Port 3232 is already in use.".into())
+        );
         state.busy = true;
-        assert_eq!(sharing_notice(&state), None);
-        state.sharing = false;
-        assert_eq!(sharing_notice(&state), None);
+        assert_eq!(headline(&state).0, "Applying…");
+        // Nothing was changed: Mesh is only starting, and says how far it is.
+        state.starting = true;
+        state.status = mesh_tray::status::STARTING.into();
+        let ready = format!("Getting {} ready", mesh_tray::THIS_COMPUTER);
+        assert_eq!(headline(&state), ("Starting…", ready));
+        state.status = "Getting NVIDIA support, 7%".into();
+        assert_eq!(headline(&state).1, "Getting NVIDIA support, 7%");
+    }
+
+    #[test]
+    fn a_machine_is_called_too_small_only_when_no_model_has_room() {
+        let mut state = State {
+            sharing: true,
+            ..Default::default()
+        };
+        let small = format!("No model fits {}", mesh_tray::THIS_COMPUTER);
+        assert_eq!(headline(&state), ("Not sharing", small));
+        // Its engine config can still name a model that fits.
+        state.serving = Some("Qwen3 0.6B".into());
+        assert_eq!(headline(&state).0, "Sharing");
+        // Short of free memory just now, with nothing picked: not too small.
+        state.serving = None;
+        state.available_models = vec![LADDER[2].model.into()];
+        assert_eq!(
+            headline(&state),
+            ("Not sharing yet", "No model loaded yet".into())
+        );
+    }
+
+    #[test]
+    fn the_panels_own_error_never_hides_the_engines_and_goes_when_it_is_over() {
+        let mut state = State {
+            error: Some("Mesh is still stopping…".into()),
+            ..Default::default()
+        };
+        let own = Some(BUSY.to_string());
+        assert_eq!(
+            errors(&state, own.as_ref()),
+            ["Mesh is still stopping…", BUSY]
+        );
+        // The headline has it, but not why a click was refused.
+        state.stopped = true;
+        assert_eq!(errors(&state, None), [""; 0]);
+        let refused = "Port 4242 is already in use. Nothing changed.";
+        state.action_error = Some(refused.into());
+        assert_eq!(errors(&state, None), [refused]);
+        // Now the headline says "Applying…" instead.
+        state.busy = true;
+        assert_eq!(errors(&state, None), ["Mesh is still stopping…", refused]);
+        assert_eq!(still_true(own.clone(), true), own);
+        assert_eq!(still_true(own, false), None);
+        let ports = Some("The two ports must be different.".to_string());
+        assert_eq!(still_true(ports.clone(), false), ports);
+    }
+
+    #[test]
+    fn a_screen_reader_gets_the_value_as_well_as_the_name() {
+        assert_eq!(
+            fold_name("When to share", "Any time", false),
+            "When to share, Any time, collapsed"
+        );
+        assert_eq!(fold_name("Advanced", "", true), "Advanced, expanded");
+        assert_eq!(
+            step_name("start", "10:00", -1),
+            "From 10:00, one hour earlier"
+        );
+        assert_eq!(step_name("end", "15:00", 1), "To 15:00, one hour later");
     }
 
     #[test]

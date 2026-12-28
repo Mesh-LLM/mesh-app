@@ -31,15 +31,19 @@ pub enum Connection {
 }
 
 /// Current launcher settings: one selected private invite, not a seed history.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Settings {
     pub share_compute: bool,
     pub connection: Connection,
     pub console_port: u16,
     pub api_port: u16,
-    /// Conditions that pause sharing (power, sunshine); see share_rules.
+    /// Conditions that pause sharing (hours, busy machine); see share_rules.
     pub share_rules: crate::share_rules::ShareRules,
+    /// Most memory a shared model may be planned for, in GB; `None` = automatic.
+    pub memory_limit_gb: Option<u16>,
+    /// Let other mesh members see this computer's name and GPU.
+    pub show_host: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +54,8 @@ impl Default for Settings {
             console_port: 3232,
             api_port: 9447,
             share_rules: Default::default(),
+            memory_limit_gb: None,
+            show_host: true,
         }
     }
 }
@@ -104,10 +110,7 @@ impl Settings {
             connection: Connection::Private {
                 invite: Some(seed.into()),
             },
-            share_compute: self.share_compute,
-            console_port: self.console_port,
-            api_port: self.api_port,
-            share_rules: self.share_rules.clone(),
+            ..self.clone()
         };
         next.validate()?;
         *self = next;
@@ -204,6 +207,8 @@ mod tests {
             console_port: 4242,
             api_port: 4243,
             share_rules: Default::default(),
+            memory_limit_gb: None,
+            show_host: true,
         };
         settings.accept_seed("new-mesh").unwrap();
         settings.save(root.path()).unwrap();
