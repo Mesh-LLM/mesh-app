@@ -1318,6 +1318,14 @@ impl Render for Panel {
     }
 }
 
+/// How tall the panel opens, given what the taskbar leaves of the screen. The
+/// title bar and the edge come on top of it, except on macOS, where the panel
+/// is drawn under them: a small screen would otherwise lose the title bar.
+fn height(room: Option<Pixels>) -> f32 {
+    let frame = if cfg!(target_os = "macos") { 0. } else { 40. };
+    room.map_or(640., |room| (f32::from(room) - frame).clamp(240., 640.))
+}
+
 /// Scroll just enough to show the whole of `line`, never past its own title.
 fn keep_in_view(scroll: &ScrollHandle, line: usize) {
     let Some(item) = scroll.bounds_for_item(line) else {
@@ -1354,7 +1362,8 @@ fn main() {
     };
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
-        let bounds = Bounds::centered(None, size(px(420.), px(640.)), cx);
+        let room = cx.primary_display().map(|d| d.visible_bounds().size.height);
+        let bounds = Bounds::centered(None, size(px(420.), px(height(room))), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -1488,9 +1497,18 @@ fn capture_preview(output: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        arm_at, arrival, errors, fold_name, headline, model_choices, step_name, still_true,
-        Palette, Panel, State, ARMS, BUSY, LADDER, OPENING,
+        arm_at, arrival, errors, fold_name, headline, height, model_choices, px, step_name,
+        still_true, Palette, Panel, State, ARMS, BUSY, LADDER, OPENING,
     };
+
+    #[test]
+    fn the_title_bar_stays_on_a_small_screen() {
+        let frame = 640. - height(Some(px(640.)));
+        assert_eq!(height(None), 640.);
+        assert_eq!(height(Some(px(1040.))), 640., "1080p at 100%");
+        // 1366 x 768 at 125%, less the taskbar.
+        assert_eq!(height(Some(px(566.))), 566. - frame);
+    }
 
     #[test]
     fn quick_clicks_add_up_and_the_last_word_is_the_one_of_mesh() {
