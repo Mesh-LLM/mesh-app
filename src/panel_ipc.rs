@@ -13,6 +13,10 @@ pub struct State {
     pub memory_limit_gb: Option<u16>,
     /// Limits this machine can offer, smallest first.
     pub memory_choices: Vec<u16>,
+    /// Where models are kept; `None` where that cannot be chosen.
+    pub models_folder: Option<String>,
+    /// The user chose it.
+    pub models_folder_chosen: bool,
     pub show_host: bool,
     /// Mesh starts at sign-in; `None` where that is not offered.
     pub at_login: Option<bool>,

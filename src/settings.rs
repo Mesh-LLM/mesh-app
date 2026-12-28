@@ -44,6 +44,8 @@ pub struct Settings {
     pub memory_limit_gb: Option<u16>,
     /// Let other mesh members see this computer's name and GPU.
     pub show_host: bool,
+    /// Where models are kept; `None` = the engine's usual folder.
+    pub models_folder: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -56,6 +58,7 @@ impl Default for Settings {
             share_rules: Default::default(),
             memory_limit_gb: None,
             show_host: true,
+            models_folder: None,
         }
     }
 }
@@ -251,10 +254,12 @@ mod tests {
             share_rules: Default::default(),
             memory_limit_gb: None,
             show_host: true,
+            models_folder: Some("models".into()),
         };
         settings.accept_seed("new-mesh").unwrap();
         settings.save(root.path()).unwrap();
         let settings = Settings::load(root.path()).unwrap();
+        assert_eq!(settings.models_folder, Some("models".into()));
         assert_eq!((settings.console_port, settings.api_port), (4242, 4243));
         assert_eq!(settings.joins(), vec![&"new-mesh".to_string()]);
     }

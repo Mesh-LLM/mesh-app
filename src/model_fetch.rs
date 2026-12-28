@@ -3,6 +3,7 @@
 //! gives up for good when Hugging Face does not answer.
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Left free on the disk of the models, for a model's small companion files and
@@ -21,8 +22,81 @@ fn hub(var: impl Fn(&str) -> Option<OsString>, cache: Option<PathBuf>) -> Option
         })
 }
 
-fn our_hub() -> Option<PathBuf> {
-    hub(|name| std::env::var_os(name), dirs::cache_dir())
+/// The folder the user chose, which the engine is given too.
+static CHOSEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Look for models in `folder` from now on; `None` = the usual one.
+pub fn keep_in(folder: Option<PathBuf>) {
+    *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = folder;
+}
+
+pub fn our_hub() -> Option<PathBuf> {
+    let chosen = CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    chosen.or_else(|| hub(|name| std::env::var_os(name), dirs::cache_dir()))
+}
+
+/// Whether models can go to `folder`, or why not.
+pub fn can_keep_in(folder: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Some((on_network, files)) = drive_of(folder) {
+        drive_fits(on_network, &files)?;
+    }
+    let probe = folder.join(format!(".mesh-{}", std::process::id()));
+    std::fs::write(&probe, b"")
+        .and_then(|()| std::fs::remove_file(&probe))
+        .map_err(|e| format!("Mesh can't write to {}: {e}", folder.display()))
+}
+
+#[cfg(any(windows, test))]
+fn drive_fits(on_network: bool, files: &str) -> Result<(), String> {
+    if on_network {
+        // Windows takes up to a minute to say that such a folder is gone.
+        return Err("Choose a folder on a drive of this PC, not on the network.".into());
+    }
+    if matches!(files, "FAT" | "FAT32") {
+        return Err(format!(
+            "This drive can't hold files over 4 GB ({files}), and most models are larger."
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the drive of `folder` is on the network, and how it keeps files.
+#[cfg(windows)]
+fn drive_of(folder: &Path) -> Option<(bool, String)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDriveTypeW, GetVolumeInformationW, GetVolumePathNameW,
+    };
+    const DRIVE_REMOTE: u32 = 4;
+    let folder: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    let mut drive = vec![0u16; folder.len() + 2];
+    let mut files = [0u16; 32];
+    // SAFETY: `folder` ends with a zero, and both buffers are given with their
+    // length. The other results are not asked for.
+    unsafe {
+        if GetVolumePathNameW(folder.as_ptr(), drive.as_mut_ptr(), drive.len() as u32) == 0 {
+            return None;
+        }
+        if GetDriveTypeW(drive.as_ptr()) == DRIVE_REMOTE {
+            return Some((true, String::new()));
+        }
+        let ok = GetVolumeInformationW(
+            drive.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            files.as_mut_ptr(),
+            files.len() as u32,
+        );
+        if ok == 0 {
+            return None;
+        }
+    }
+    let end = files.iter().position(|unit| *unit == 0)?;
+    Some((false, String::from_utf16_lossy(&files[..end])))
 }
 
 /// The folder of `model` in `hub`, and the hash and size of its file.
@@ -145,6 +219,18 @@ fn refused_an_answer(e: &ureq::Transport) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_models_folder_must_be_here_and_take_large_files() {
+        let here = tempfile::tempdir().unwrap();
+        can_keep_in(here.path()).unwrap();
+        assert_eq!(std::fs::read_dir(here.path()).unwrap().count(), 0);
+        let gone = can_keep_in(&here.path().join("gone")).unwrap_err();
+        assert!(gone.contains("can't write"), "{gone}");
+        assert!(drive_fits(false, "NTFS").is_ok() && drive_fits(false, "exFAT").is_ok());
+        assert!(drive_fits(false, "FAT32").unwrap_err().contains("4 GB"));
+        assert!(drive_fits(true, "NTFS").unwrap_err().contains("network"));
+    }
     use crate::model_selection::{GEMMA, SMALL};
 
     #[test]

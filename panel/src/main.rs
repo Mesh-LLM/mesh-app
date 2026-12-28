@@ -106,6 +106,8 @@ impl Panel {
             api_port: 9447,
             console_port: 3232,
             memory_choices: vec![8, 12, 16, 24],
+            models_folder: cfg!(not(target_os = "macos")).then(|| r"D:\Mesh models".into()),
+            models_folder_chosen: true,
             show_host: true,
             at_login: cfg!(windows).then_some(false),
             spending: Some(panel_ipc::Spending::default()),

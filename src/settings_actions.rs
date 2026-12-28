@@ -76,6 +76,37 @@ impl App {
         self.queue_settings(next);
     }
 
+    /// A model takes 3 to 18 GB, more than the system's drive often has left.
+    pub(super) fn choose_models_folder(&mut self) {
+        if self.resetting || self.stopping.is_some() || self.pending_settings.is_some() {
+            return;
+        }
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("Choose where Mesh keeps its models")
+            .pick_folder()
+        else {
+            return;
+        };
+        let now = mesh_tray::model_fetch::our_hub();
+        if now.as_ref() == Some(&folder) {
+            return;
+        }
+        if let Err(e) = mesh_tray::model_fetch::can_keep_in(&folder) {
+            native::notice("Could not use this folder", &e);
+            return;
+        }
+        let now = now.map_or_else(String::new, |now| now.display().to_string());
+        let detail = format!(
+            "{}\n\nMesh restarts, and downloads the model it needs to this folder. The ones you already have stay where they are:\n{now}",
+            folder.display()
+        );
+        if native::confirm("Keep models here?", &detail, "Use this folder") {
+            let mut next = self.settings.clone();
+            next.models_folder = Some(folder);
+            self.queue_settings(next);
+        }
+    }
+
     pub(super) fn queue_settings(&mut self, next: settings::Settings) {
         if self.resetting || self.stopping.is_some() || self.pending_settings.is_some() {
             return;
@@ -145,13 +176,21 @@ impl App {
         self.reset_if_confirmed(confirmed);
     }
 
+    /// Reset keeps the models, so it keeps where they are.
+    fn settings_after_reset(&self) -> settings::Settings {
+        settings::Settings {
+            models_folder: self.settings.models_folder.clone(),
+            ..Default::default()
+        }
+    }
+
     fn reset_if_confirmed(&mut self, confirmed: bool) {
         if !confirmed {
             return;
         }
         if mesh_tray::private_reset::pending(&self.root) && self.child.is_none() {
             self.retire_private = true;
-            self.queue_settings(settings::Settings::default());
+            self.queue_settings(self.settings_after_reset());
             return;
         }
         let ours = self.settings.console_port;
@@ -179,7 +218,7 @@ impl App {
             }
             Ok(()) => {
                 self.retire_private = true;
-                self.queue_settings(settings::Settings::default());
+                self.queue_settings(self.settings_after_reset());
             },
             Err(error) => native::notice("Reset incomplete", &format!("{error}. Some payment preferences may already have changed. Tray settings were not reset; wallet funds and history were not erased. Check Payments and try Reset again.")),
         }
@@ -206,6 +245,26 @@ mod tests {
             std::fs::read(root.path().join("launcher.json")).unwrap(),
             before
         );
+    }
+
+    #[test]
+    fn reset_keeps_the_models_folder_and_a_missing_one_is_noticed() {
+        let root = tempfile::tempdir().unwrap();
+        let models = root.path().join("models");
+        let settings = settings::Settings {
+            models_folder: Some(models.clone()),
+            share_compute: false,
+            ..Default::default()
+        };
+        let app = App::new(root.path().into(), settings);
+        let after = app.settings_after_reset();
+        assert_eq!(after.models_folder.as_ref(), Some(&models));
+        assert!(after.share_compute);
+        assert!(app.models_folder_is_gone());
+        std::fs::create_dir(&models).unwrap();
+        assert!(!app.models_folder_is_gone());
+        let usual = App::new(root.path().into(), settings::Settings::default());
+        assert!(!usual.models_folder_is_gone());
     }
 
     #[test]
