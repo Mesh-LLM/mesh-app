@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 /// Written by the engine process while it downloads, read by the tray.
 const FILE: &str = "engine-download.json";
 
-/// What this app downloaded. The folder is shared with Skippy's own command,
-/// so only these are removed once a newer engine has taken their place.
+/// What this app downloaded. The `mesh-llm` command keeps its own in the same
+/// folder, so only these are removed once a newer engine has taken their place.
 const OURS: &str = "engine-files.json";
 
 /// The engine's own switch, stronger than its config: `1` keeps it from
