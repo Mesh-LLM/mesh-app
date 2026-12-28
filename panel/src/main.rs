@@ -794,6 +794,7 @@ impl Render for Panel {
             .gap_4()
             .px_5()
             .pt(px(if cfg!(target_os = "macos") { 40. } else { 18. }))
+            .pb(px(10.))
             .child(
                 img(art.wordmark.clone())
                     .flex_none()
@@ -984,7 +985,7 @@ impl Render for Panel {
             .flex_col()
             .items_center()
             .px_5()
-            .pt(between(30., 14.))
+            .pt(between(20., 4.))
             .pb(between(26., 18.))
             .child(
                 div()
@@ -1303,7 +1304,16 @@ impl Render for Panel {
             .flex_col()
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.text))
-            .child(header)
+            // The rest passes under it: a line keeps the two apart.
+            .child(
+                header
+                    .border_b_1()
+                    .border_color(rgb(if scroll.offset().y < px(0.) {
+                        palette.line
+                    } else {
+                        palette.bg
+                    })),
+            )
             .child(content)
     }
 }
