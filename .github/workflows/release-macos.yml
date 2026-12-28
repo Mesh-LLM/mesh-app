@@ -309,7 +309,7 @@ jobs:
           [[ "$GITHUB_REF" != refs/tags/v* ]] || tag="$GITHUB_REF_NAME"
           # Run again for the same commit, the new files replace the old ones.
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber out/*.zip out/*.exe out/*.sha256
-          line="On Windows, open the setup program. It isn't signed yet, so Windows warns before it starts."
+          line="On Windows, open the setup program. It isn't signed yet, so your browser or Windows warns first: [how to go on](https://github.com/Mesh-LLM/mesh-app#get-started)."
           notes="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json body --jq .body)"
           [[ "$notes" == *"$line"* ]] || notes+=$'\n\n'"$line"
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "Mesh $APP_VERSION" --notes "$notes"
