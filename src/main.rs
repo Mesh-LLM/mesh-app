@@ -853,14 +853,13 @@ impl App {
                     ) {
                         return Ok(());
                     }
-                    let command = mesh_tray::agent_launch::prepare(
+                    mesh_tray::agent_launch::launch(
                         id,
                         &self.root,
                         &folder,
                         self.settings.api_port,
                         &model,
-                    )?;
-                    mesh_tray::agent_launch::open_terminal(&command)
+                    )
                 })();
                 if let Err(error) = result {
                     native::notice("Could not launch agent", &error);

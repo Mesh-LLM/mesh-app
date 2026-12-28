@@ -97,6 +97,14 @@ pub fn send_action(root: &Path, action: &Action) -> Result<(), String> {
     )
 }
 
+/// Let the dialog the tray may answer a click with open in front. Windows keeps
+/// that for the program that was clicked, and would leave it behind the panel.
+#[cfg(windows)]
+pub fn let_in_front(tray: u32) {
+    // SAFETY: plain call; it only fails.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(tray) };
+}
+
 fn commands(root: &Path) -> PathBuf {
     root.join("panel-commands")
 }
