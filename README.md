@@ -31,8 +31,13 @@ Some features are still experimental or examples
 On macOS, open the DMG, drag **Mesh.app** into **Applications**, and launch it.
 Click the Mesh icon in the menu bar. The app is in preview, and Linux is experimental.
 
-On Windows, open the setup program. It isn't signed yet, so Windows warns before it starts: choose
-**More info**, then **Run anyway**. A PC with Smart App Control turned on refuses it.
+On Windows, open the setup program. It isn't signed yet, so you get a warning first:
+
+- Edge holds the file back. Point at it in the downloads list, then choose **…**, **Keep**, the arrow
+  next to **Delete**, and **Keep anyway**.
+- With another browser, Windows stops it when you open it. Choose **More info**, then **Run anyway**.
+
+A PC with Smart App Control turned on refuses it.
 The first time you share, Mesh downloads the engine files your graphics card needs.
 A published build asks GitHub once a day whether a newer one is out, and says so in Settings;
 `MESH_LLM_NO_UPDATE_CHECK=1` turns that off.
