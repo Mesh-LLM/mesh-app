@@ -29,10 +29,11 @@ impl Panel {
         if self.answer_first() {
             return;
         }
-        self.error = match self.blocked() {
-            Some(why) => Some(why.into()),
-            None => panel_ipc::send_action(&self.root, &action).err(),
+        let sent = match self.blocked() {
+            Some(why) => Err(why.into()),
+            None => panel_ipc::send_action(&self.root, &action),
         };
+        self.after_sending(sent, cx);
         cx.notify();
     }
 

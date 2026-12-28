@@ -85,6 +85,8 @@ pub struct Payments {
     spending_target: Option<(u16, u32)>,
     spending_busy: bool,
     spending_error: Option<String>,
+    /// This engine has no payments plugin.
+    no_spending: bool,
     next_spending: Instant,
 }
 
@@ -118,6 +120,7 @@ impl Payments {
             spending_target: None,
             spending_busy: false,
             spending_error: None,
+            no_spending: false,
             next_spending: Instant::now(),
             reset_result: None,
             private_off: None,
@@ -159,13 +162,14 @@ impl Payments {
             self.spending = None;
             self.spending_busy = false;
             self.spending_error = None;
+            self.no_spending = false;
             self.next_spending = now;
         }
         while let Ok(reply) = self.replies.try_recv() {
             self.handle(reply, target);
         }
         if let Some(t) = spending_target {
-            if !self.spending_busy && now >= self.next_spending {
+            if !self.spending_busy && !self.no_spending && now >= self.next_spending {
                 self.spending_busy = true;
                 self.next_spending = now + REFRESH;
                 self.send(t, Job::ReadSpending);
@@ -303,10 +307,14 @@ impl Payments {
                     }
                     // No payments plugin (the free setup): nothing to show and
                     // nothing to poll until a new runtime (e.g. after install).
+                    // With a wallet there is one, which answers the same while
+                    // it starts.
                     Err(payments::Error::Unavailable) => {
                         self.spending = None;
-                        self.spending_error = None;
-                        self.spending_busy = true;
+                        self.no_spending = !self.wallet();
+                        self.spending_error = self
+                            .wallet()
+                            .then(|| "Payments are not ready in this Mesh yet.".into());
                     }
                     Err(e) => {
                         self.spending = None;
@@ -749,7 +757,8 @@ mod tests {
             Reply::Spending(t, Err(payments::Error::Unavailable)),
             Some(t),
         );
-        assert!(p.spending_busy, "no plugin: no further polls");
+        assert!(p.no_spending, "no plugin: no further polls");
+        assert!(!p.spending_busy, "the panel would say it is still checking");
         assert!(p.spending_error.is_none(), "free setup shows no error");
         p.handle(Reply::Spending(t, Err(payments::Error::Transport)), Some(t));
         assert!(

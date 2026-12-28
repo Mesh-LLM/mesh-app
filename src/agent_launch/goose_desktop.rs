@@ -138,11 +138,30 @@ fn profile(root: &Path) -> Result<PathBuf, String> {
     Ok(profile)
 }
 
+/// Where this Goose keeps its windows. A second one that shares the folder of
+/// an open one hands over to it and stops: that one would come forward in the
+/// folder and on the port it was opened with, not in what was just chosen. Each
+/// open Goose gets its own, and the sessions stay in one list.
+fn free_windows_folder(profile: &Path) -> PathBuf {
+    let mut folder = profile.join("desktop");
+    let mut number = 2;
+    while in_use(&folder) {
+        folder = profile.join(format!("desktop-{number}"));
+        number += 1;
+    }
+    folder
+}
+
+/// Chromium keeps this file open, for itself to write, as long as it runs. One
+/// that a power cut left can be opened.
+fn in_use(folder: &Path) -> bool {
+    let lock = folder.join("lockfile");
+    lock.exists() && std::fs::OpenOptions::new().write(true).open(lock).is_err()
+}
+
 fn command(program: &Path, profile: &Path, folder: &Path, port: u16, model: &str) -> Command {
-    // A second Goose hands over to the open one and stops, unless its windows
-    // are kept elsewhere too.
     let mut windows = OsString::from("--user-data-dir=");
-    windows.push(profile.join("desktop"));
+    windows.push(free_windows_folder(profile));
     let mut command = Command::new(program);
     command
         .arg(windows)
@@ -190,6 +209,32 @@ mod tests {
             first_goose([Some(other), Some(removed), Some(goose.clone())]),
             Some(goose)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_goose_that_is_open_keeps_its_windows_folder_to_itself() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let profile = tempfile::tempdir().unwrap();
+        let first = profile.path().join("desktop");
+        let second = profile.path().join("desktop-2");
+        assert_eq!(free_windows_folder(profile.path()), first);
+
+        std::fs::create_dir(&first).unwrap();
+        let lock = first.join("lockfile");
+        let open = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            // FILE_SHARE_READ, as Chromium does.
+            .share_mode(1)
+            .open(&lock)
+            .unwrap();
+        assert_eq!(free_windows_folder(profile.path()), second);
+        drop(open);
+        // Left there by a power cut.
+        assert!(lock.exists());
+        assert_eq!(free_windows_folder(profile.path()), first);
     }
 
     #[test]

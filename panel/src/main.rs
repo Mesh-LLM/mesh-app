@@ -70,11 +70,16 @@ enum Section {
 struct Panel {
     root: PathBuf,
     daily_limit: Option<Entity<gpui_kit::component::input::InputState>>,
+    /// The saved limit the field was filled with, in msat.
+    limit_shown: Option<u64>,
     ports: Option<advanced::Ports>,
     state: State,
     app: AppConfig,
     auto: Option<&'static str>,
     error: Option<String>,
+    /// What was clicked is shown at once. Until Mesh has taken these commands,
+    /// counted as it counts them, what it says is older than the panel.
+    sent: Option<(u64, std::time::Instant)>,
     /// Mode just picked (private?), shown at once until saved or cancelled.
     picked: Option<(bool, u64)>,
     preview: bool,
@@ -146,11 +151,13 @@ impl Panel {
         Self {
             root: PathBuf::new(),
             daily_limit: None,
+            limit_shown: None,
             ports: None,
             app: state.preferences.clone(),
             state,
             auto: Some(LADDER[1].model),
             error: Some("Read-only preview · no live Mesh connection".into()),
+            sent: None,
             picked: None,
             preview: true,
             opened: None,
@@ -176,10 +183,12 @@ impl Panel {
             app: state.preferences.clone(),
             state,
             daily_limit: None,
+            limit_shown: None,
             ports: None,
             preview: false,
             auto,
             error: None,
+            sent: None,
             picked: None,
             open: None,
             opened: None,
@@ -223,14 +232,91 @@ impl Panel {
         }
         #[cfg(windows)]
         panel_ipc::let_in_front(self.state.tray_pid);
-        self.error = if self.preview {
-            Some(PREVIEW.into())
+        if self.preview {
+            self.error = Some(PREVIEW.into());
         } else {
-            panel_ipc::send(&self.root, id)
-                .err()
-                .map(|e| format!("Could not reach Mesh: {e}"))
-        };
+            let sent = panel_ipc::send(&self.root, id);
+            if sent.is_ok() {
+                self.show(id);
+            }
+            self.after_sending(sent.map_err(|e| format!("Could not reach Mesh: {e}")), cx);
+        }
         cx.notify();
+    }
+
+    /// Move the control that was clicked: a second click acts on what it shows.
+    fn show(&mut self, id: &str) {
+        if let Some(rules) = self.state.rules.after(id) {
+            self.state.rules = rules;
+        } else if id == "login" {
+            self.state.at_login = self.state.at_login.map(|on| !on);
+        }
+    }
+
+    /// Follow what Mesh makes of a command, sooner than the next look at it.
+    fn after_sending(&mut self, sent: Result<(), String>, cx: &mut Context<Self>) {
+        self.error = sent.err();
+        if self.error.is_some() {
+            return;
+        }
+        let followed = self.sent.is_some();
+        self.expect_one_more();
+        if followed {
+            return;
+        }
+        let root = self.root.clone();
+        cx.spawn(async move |panel, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let r = root.clone();
+            let next = cx
+                .background_executor()
+                .spawn(async move { Panel::load(r) })
+                .await;
+            let waiting = panel.update(cx, |p, cx| {
+                p.refresh(next, cx);
+                p.sent.is_some()
+            });
+            if !matches!(waiting, Ok(true)) {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn expect_one_more(&mut self) {
+        let taken = self
+            .sent
+            .map_or(self.state.command_revision, |(until, _)| until);
+        self.sent = Some((taken.wrapping_add(1), std::time::Instant::now()));
+    }
+
+    /// Whether `next` was written before Mesh took the last command. One that
+    /// opens a question is only counted once that is answered.
+    fn older(&self, next: &State) -> bool {
+        self.sent.is_some_and(|(until, at)| {
+            let left = until.wrapping_sub(next.command_revision);
+            (1..=u64::MAX / 2).contains(&left) && at.elapsed() < Duration::from_secs(3)
+        })
+    }
+
+    fn refresh(&mut self, next: Self, cx: &mut Context<Self>) {
+        if self.older(&next.state) {
+            return;
+        }
+        self.sent = None;
+        let changed = self.state != next.state || self.app != next.app;
+        if next.state.sharing && !self.state.sharing {
+            self.opened = None;
+        }
+        self.state = next.state;
+        self.app = next.app;
+        self.auto = next.auto;
+        self.error = still_true(self.error.take(), self.state.busy);
+        if changed || self.copied.is_some() {
+            cx.notify();
+        }
     }
 
     /// Why a setting cannot be saved now, if it cannot.
@@ -254,7 +340,7 @@ impl Panel {
         let mut next = self.app.clone();
         f(&mut next);
         let action = if next.model != self.app.model {
-            Some(panel_ipc::Action::SetModel(next.model))
+            Some(panel_ipc::Action::SetModel(next.model.clone()))
         } else {
             next.prices
                 .iter()
@@ -265,7 +351,11 @@ impl Panel {
                 })
         };
         if let Some(action) = action {
-            self.error = panel_ipc::send_action(&self.root, &action).err();
+            let sent = panel_ipc::send_action(&self.root, &action);
+            if sent.is_ok() {
+                self.app = next;
+            }
+            self.after_sending(sent, cx);
         }
         cx.notify();
     }
@@ -287,7 +377,7 @@ impl Panel {
 }
 
 const PREVIEW: &str = "Preview only. No Mesh settings are changed.";
-const BUSY: &str = "Not saved, Mesh is restarting. Try again in a moment.";
+const BUSY: &str = panel_ipc::BUSY;
 
 /// What is left of the panel's own error: being busy is over once Mesh is not.
 fn still_true(error: Option<String>, busy: bool) -> Option<String> {
@@ -300,8 +390,10 @@ fn still_true(error: Option<String>, busy: bool) -> Option<String> {
 fn errors(state: &State, own: Option<&String>) -> Vec<String> {
     let in_headline = state.stopped && !state.starting && !state.busy;
     let engine = state.error.iter().filter(|_| !in_headline);
+    // Mesh keeps it until the next action; being busy ends sooner.
+    let action = state.action_error.iter();
     engine
-        .chain(&state.action_error)
+        .chain(action.filter(|e| state.busy || *e != BUSY))
         .chain(own)
         .cloned()
         .collect()
@@ -1323,22 +1415,7 @@ fn main() {
                 });
             }
             raised = Some(next.state.raise);
-            if view
-                .update(cx, |p, cx| {
-                    let changed = p.state != next.state;
-                    if next.state.sharing && !p.state.sharing {
-                        p.opened = None;
-                    }
-                    p.state = next.state;
-                    p.app = next.app;
-                    p.auto = next.auto;
-                    p.error = still_true(p.error.take(), p.state.busy);
-                    if changed || p.copied.is_some() {
-                        cx.notify();
-                    }
-                })
-                .is_err()
-            {
+            if view.update(cx, |p, cx| p.refresh(next, cx)).is_err() {
                 break;
             }
         })
@@ -1402,8 +1479,44 @@ fn capture_preview(output: &str) {
 mod tests {
     use super::{
         arm_at, arrival, errors, fold_name, headline, model_choices, step_name, still_true,
-        Palette, State, ARMS, BUSY, LADDER, OPENING,
+        Palette, Panel, State, ARMS, BUSY, LADDER, OPENING,
     };
+
+    #[test]
+    fn quick_clicks_add_up_and_the_last_word_is_the_one_of_mesh() {
+        let mut panel = Panel::load("no such folder".into());
+        panel.state.command_revision = u64::MAX;
+        let before = panel.state.rules.clone();
+        for id in [
+            "share:hours=11:00-15:00",
+            "share:hours=12:00-15:00",
+            "share:games",
+        ] {
+            panel.show(id);
+            panel.expect_one_more();
+        }
+        assert_eq!(panel.state.rules.hours.start, 12 * 60);
+        assert_ne!(panel.state.rules.yield_games, before.yield_games);
+
+        // Mesh has taken none, then two of the three.
+        let mut mesh = State {
+            command_revision: u64::MAX,
+            ..Default::default()
+        };
+        assert!(panel.older(&mesh));
+        mesh.command_revision = 1;
+        assert!(panel.older(&mesh));
+        mesh.command_revision = 2;
+        assert!(!panel.older(&mesh));
+        // A restarted Mesh counts from zero again: it is not waited for long.
+        panel.sent = Some((900, std::time::Instant::now()));
+        mesh.command_revision = 0;
+        assert!(panel.older(&mesh));
+        panel.sent = panel.sent.and_then(|(until, at)| {
+            Some((until, at.checked_sub(std::time::Duration::from_secs(4))?))
+        });
+        assert!(!panel.older(&mesh));
+    }
 
     #[test]
     fn controls_stand_out_from_the_background() {
