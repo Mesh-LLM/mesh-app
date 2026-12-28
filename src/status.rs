@@ -12,6 +12,12 @@ pub struct Snapshot {
     pub node_state: String,
     /// Model the engine is loading or serving, when it has one.
     pub model_name: String,
+    /// What the engine could not do with a model, in its own words, once it is
+    /// so for all that it was started with. It takes them one after the other.
+    pub model_error: Option<String>,
+    /// Someone loads and unloads models by hand: a model that is not there is
+    /// not on its way.
+    pub by_hand: bool,
     /// Live inference counters, when the engine reports them.
     pub activity: Option<Activity>,
 }
@@ -31,6 +37,61 @@ pub struct Activity {
     /// Other nodes seen, and how many of them are serving a model.
     pub peers: u64,
     pub serving_peers: u64,
+    /// What just kept a computer out of this private Mesh.
+    pub refused: Option<Refused>,
+}
+
+/// By this computer's clock.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| now.as_millis() as u64)
+}
+
+/// Refusals that people can do something about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum Refused {
+    /// Another computer, by this one: their clocks are more than 30 s apart. It
+    /// is not told why.
+    Clock,
+    /// This computer: its invite ran out before it ever joined with it.
+    Invite,
+}
+
+impl Refused {
+    pub fn text(self) -> &'static str {
+        match self {
+            Refused::Clock => "Another computer can't join: check the clock on both",
+            Refused::Invite => "Your invite has expired: ask for a new one",
+        }
+    }
+}
+
+/// Computers ask again every minute, so an older refusal is over. So is one of a
+/// computer that got in since.
+fn refused(value: &serde_json::Value, now_ms: u64) -> Option<Refused> {
+    if value["publication_state"].as_str() != Some("private") {
+        return None;
+    }
+    let got_in = |id: &serde_json::Value| {
+        value["peers"]
+            .as_array()
+            .is_some_and(|peers| id.is_string() && peers.iter().any(|p| p["id"] == *id))
+    };
+    value["recent_mesh_rejections"]
+        .as_array()?
+        .iter()
+        .filter(|r| {
+            r["observed_at_unix_ms"]
+                .as_u64()
+                .is_some_and(|at| at.abs_diff(now_ms) < 90_000)
+                && !got_in(&r["peer_id"])
+        })
+        .find_map(|r| match (r["source"].as_str()?, r["reason"].as_str()?) {
+            ("join", "bootstrap_token_expired") => Some(Refused::Invite),
+            (_, "direct_proof_stale") => Some(Refused::Clock),
+            _ => None,
+        })
 }
 
 /// Project the engine status into `Activity`; `None` without routing metrics.
@@ -65,16 +126,80 @@ pub fn activity(value: &serde_json::Value) -> Option<Activity> {
         completed: count("successful_requests"),
         peers: peers(false),
         serving_peers: peers(true),
+        refused: refused(value, now_ms()),
+    })
+}
+
+/// Where the engine is with the model that this computer shares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Finding it, or downloading it the first time.
+    Fetching,
+    NotFetched,
+    /// It has the file, and is putting it in memory.
+    Loading,
+    NotLoaded,
+    Ready,
+}
+
+/// The engine calls all of these "standby" but the last, and names the model as
+/// soon as it has the file. It never tries a step that failed again.
+pub fn stage(s: &Snapshot) -> Stage {
+    match (s.serving_models.is_empty(), s.model_error.is_some()) {
+        _ if s.node_state == "serving" => Stage::Ready,
+        (true, false) => Stage::Fetching,
+        (true, true) => Stage::NotFetched,
+        (false, false) => Stage::Loading,
+        (false, true) => Stage::NotLoaded,
+    }
+}
+
+/// What keeps `model` from being shared, for the menu. `None` once it is.
+/// `progress`: how much of its file is there.
+pub fn waiting(s: &Snapshot, model: &str, progress: Option<&str>) -> Option<String> {
+    Some(match (stage(s), progress) {
+        (Stage::Fetching, Some(progress)) => format!("Getting {model}, {progress}"),
+        (Stage::Fetching, None) => format!("Getting {model} ready…"),
+        (Stage::NotFetched, _) => format!("Could not get {model}"),
+        (Stage::Loading, _) => format!("Loading {model}…"),
+        (Stage::NotLoaded, _) => format!("Could not load {model}"),
+        (Stage::Ready, _) => return None,
     })
 }
 
 /// The status line while the engine comes up with nothing more to say.
 pub const STARTING: &str = "Mesh is starting…";
 
+/// The status line of a running engine that sees no other computer.
+pub const ALONE: &str = "No other computer online yet";
+
+/// With an invite, the engine looks for the mesh before it answers anything. It
+/// takes a few seconds, or two minutes when nobody there is online.
+///
+/// A first launch can also sit on the macOS `keychain` prompt; say so instead
+/// of failing, since killing the engine asks again.
+pub fn starting(joining: bool, since: Duration, keychain: bool) -> &'static str {
+    let asked = keychain && since > Duration::from_secs(15);
+    match (joining && since > Duration::from_secs(10), asked) {
+        (true, true) => "Looking for the other computers… allow keychain access if asked",
+        (true, false) => "Looking for the other computers…",
+        (false, true) => "Starting… allow keychain access if asked",
+        (false, false) => STARTING,
+    }
+}
+
+/// `false` too when the engine does not say.
+pub fn alone(activity: Option<Activity>) -> bool {
+    activity.is_some_and(|a| a.peers == 0)
+}
+
 /// What people call the model this node serves, when this app did not pick it:
 /// the engine's own config declares it, or the engine chose it.
 pub fn served_name(s: &Snapshot) -> Option<String> {
-    let id = s.serving_models.first().filter(|_| s.running)?;
+    let id = s
+        .serving_models
+        .first()
+        .filter(|_| s.running && stage(s) == Stage::Ready)?;
     let name = short_model(&s.model_name);
     Some(if name.is_empty() {
         short_model(id)
@@ -86,11 +211,16 @@ pub fn served_name(s: &Snapshot) -> Option<String> {
 /// Short, human status for the menu, from the engine's own state.
 pub fn describe(s: &Snapshot) -> String {
     let model = short_model(&s.model_name);
+    let refused = s.activity.and_then(|a| a.refused);
+    if let (Some(refused), "serving" | "client") = (refused, s.node_state.as_str()) {
+        return refused.text().into();
+    }
     match (s.node_state.as_str(), model.is_empty()) {
         ("loading", false) => format!("Loading {model}…"),
         ("loading", true) => "Loading a model…".into(),
         ("serving", false) => format!("Sharing {model}"),
         ("serving", true) => "Sharing".into(),
+        _ if alone(s.activity) => ALONE.into(),
         ("client", _) => "Connected, not sharing".into(),
         _ => "Connected, no model loaded".into(),
     }
@@ -101,6 +231,10 @@ fn short_model(name: &str) -> String {
     let name = name.trim();
     let name = name.rsplit('/').next().unwrap_or(name);
     let name = name.split([':', '@']).next().unwrap_or(name);
+    if name.starts_with("sha256-") {
+        // A file on this computer, that the engine only knows by its hash.
+        return "a local model".into();
+    }
     name.trim_end_matches("-GGUF")
         .trim_end_matches(".gguf")
         .to_string()
@@ -153,6 +287,8 @@ pub fn snapshot(port: u16) -> Snapshot {
         })
         .and_then(|instance| instance["pid"].as_u64())
         .and_then(|pid| u32::try_from(pid).ok());
+    let intents = &value["runtime"]["intent_summary"];
+    let count = |kind: &str| intents[kind].as_u64().unwrap_or(0);
     Snapshot {
         pid,
         running: true,
@@ -168,6 +304,11 @@ pub fn snapshot(port: u16) -> Snapshot {
                     .collect()
             })
             .unwrap_or_default(),
+        model_error: intents["recent_errors"]
+            .as_array()
+            .filter(|errors| errors.len() as u64 >= count("durable_count"))
+            .and_then(|errors| Some(errors.first()?.as_str()?.to_string())),
+        by_hand: count("session_count") > 0,
         private_owner: value["owner"]["owner_id"]
             .as_str()
             .filter(|_| {
@@ -190,15 +331,49 @@ mod tests {
         let mut s = Snapshot {
             running: true,
             model_name: "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M".into(),
+            serving_models: vec!["3f9a0c".into()],
+            node_state: "standby".into(),
             ..Default::default()
         };
         assert_eq!(served_name(&s), None, "loading is not serving");
-        s.serving_models = vec!["3f9a0c".into()];
+        s.node_state = "serving".into();
         assert_eq!(served_name(&s).as_deref(), Some("Qwen3.8-27B"));
         s.model_name.clear();
         assert_eq!(served_name(&s).as_deref(), Some("3f9a0c"));
+        s.model_name = "local-gguf/sha256-8465627f3328b215".into();
+        assert_eq!(served_name(&s).as_deref(), Some("a local model"));
         s.running = false;
         assert_eq!(served_name(&s), None);
+    }
+
+    #[test]
+    fn a_failure_counts_once_no_other_model_is_on_its_way() {
+        use std::io::{Read, Write};
+        let read = |durable: u64, session: u64, errors: &[&str]| {
+            let body = serde_json::json!({"peers": [], "runtime": {"intent_summary": {
+                "durable_count": durable, "session_count": session, "recent_errors": errors,
+            }}})
+            .to_string();
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            let engine = std::thread::spawn(move || {
+                let (mut client, _) = server.accept().unwrap();
+                let _ = client.read(&mut [0; 2048]);
+                let length = body.len();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+                client.write_all((head + &body).as_bytes()).unwrap();
+            });
+            let s = snapshot(port);
+            engine.join().unwrap();
+            assert!(s.running);
+            (s.model_error, s.by_hand)
+        };
+        let failed = || Some("no such file".to_string());
+        assert_eq!(read(1, 0, &[]), (None, false));
+        assert_eq!(read(1, 0, &["no such file"]), (failed(), false));
+        assert_eq!(read(2, 0, &["no such file"]), (None, false));
+        assert_eq!(read(2, 0, &["no such file", "other"]), (failed(), false));
+        assert_eq!(read(1, 1, &[]), (None, true));
     }
 
     #[test]
@@ -313,6 +488,37 @@ mod describe_tests {
     use super::*;
 
     #[test]
+    fn a_first_start_says_what_it_waits_for_and_a_failure_is_not_sharing() {
+        // As the engine reports them, from a start to a model that is served.
+        let mut s = Snapshot {
+            running: true,
+            node_state: "standby".into(),
+            ..Default::default()
+        };
+        let line = |s: &Snapshot, p| waiting(s, "Qwen3.5 4B", p);
+        assert_eq!(line(&s, None).unwrap(), "Getting Qwen3.5 4B ready…");
+        let progress = Some("34% of 2.7 GB");
+        assert_eq!(
+            line(&s, progress).unwrap(),
+            "Getting Qwen3.5 4B, 34% of 2.7 GB"
+        );
+        s.model_error = Some("Fetch Hugging Face repo".into());
+        assert_eq!(line(&s, progress).unwrap(), "Could not get Qwen3.5 4B");
+
+        s.model_error = None;
+        s.serving_models = vec!["unsloth/Qwen3.5-4B-GGUF:Q4_K_M".into()];
+        assert_eq!(line(&s, None).unwrap(), "Loading Qwen3.5 4B…");
+        s.model_error = Some("model launch failed".into());
+        assert_eq!(line(&s, None).unwrap(), "Could not load Qwen3.5 4B");
+        assert_eq!(served_name(&s), None);
+
+        // Another model failed, or this one the time before.
+        s.node_state = "serving".into();
+        assert_eq!(line(&s, None), None);
+        assert!(served_name(&s).is_some());
+    }
+
+    #[test]
     fn activity_reads_session_counters_and_other_peers() {
         let v = serde_json::json!({"node_id":"me","routing_metrics":{
             "completion_tokens_observed":1912,"successful_requests":7,
@@ -328,6 +534,7 @@ mod describe_tests {
                 completed: 7,
                 peers: 2,
                 serving_peers: 1,
+                refused: None,
             })
         );
         assert_eq!(activity(&serde_json::json!({"peers":[]})), None);
@@ -350,5 +557,76 @@ mod describe_tests {
         assert_eq!(describe(&snap("serving", m)), "Sharing Qwen3.8-27B");
         assert_eq!(describe(&snap("client", "")), "Connected, not sharing");
         assert_eq!(describe(&snap("standby", "")), "Connected, no model loaded");
+    }
+
+    #[test]
+    fn a_computer_that_sees_no_other_is_not_connected() {
+        let with = |state: &str, peers| Snapshot {
+            activity: Some(Activity {
+                peers,
+                ..Default::default()
+            }),
+            ..snap(state, "")
+        };
+        assert_eq!(describe(&with("client", 0)), ALONE);
+        assert_eq!(describe(&with("standby", 0)), ALONE);
+        assert_eq!(describe(&with("serving", 0)), "Sharing");
+        assert_eq!(describe(&with("client", 1)), "Connected, not sharing");
+    }
+
+    #[test]
+    fn a_refusal_that_people_can_mend_is_said() {
+        let now = 1_800_000_000_000;
+        let status = |publication: &str, source: &str, reason: &str, at: u64| {
+            serde_json::json!({"publication_state": publication, "recent_mesh_rejections": [
+                {"source": source, "reason": reason, "observed_at_unix_ms": at}]})
+        };
+        let stale = |publication, at| status(publication, "gossip", "direct_proof_stale", at);
+        assert_eq!(
+            refused(&stale("private", now - 60_000), now),
+            Some(Refused::Clock)
+        );
+        assert_eq!(refused(&stale("private", now - 90_000), now), None);
+        // Its clock was set right.
+        let mut late = stale("private", now);
+        late["recent_mesh_rejections"][0]["peer_id"] = "80d5103289".into();
+        late["peers"] = serde_json::json!([{"id": "5dd9dde0ab"}]);
+        assert_eq!(refused(&late, now), Some(Refused::Clock));
+        late["peers"][0]["id"] = "80d5103289".into();
+        assert_eq!(refused(&late, now), None);
+        // Strangers' clocks are nobody's business here.
+        assert_eq!(refused(&stale("public", now), now), None);
+        let expired = |source| status("private", source, "bootstrap_token_expired", now);
+        assert_eq!(refused(&expired("join"), now), Some(Refused::Invite));
+        assert_eq!(refused(&expired("gossip"), now), None);
+        let other = status("private", "gossip", "build_proof_invalid", now);
+        assert_eq!(refused(&other, now), None);
+        assert_eq!(refused(&serde_json::json!({}), now), None);
+
+        let mut s = Snapshot {
+            node_state: "serving".into(),
+            activity: Some(Activity {
+                refused: Some(Refused::Clock),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(describe(&s), Refused::Clock.text());
+        s.activity = Some(Default::default());
+        assert_eq!(describe(&s), "Sharing");
+    }
+
+    #[test]
+    fn a_long_start_with_an_invite_says_what_it_waits_for() {
+        let (short, long) = (Duration::from_secs(7), Duration::from_secs(60));
+        for keychain in [false, true] {
+            assert_eq!(starting(true, short, keychain), STARTING);
+            assert!(starting(true, long, keychain).starts_with("Looking for the other computers"));
+        }
+        assert_eq!(starting(false, long, false), STARTING);
+        // The keychain hint must not hide the wait for the others, nor the reverse.
+        assert!(starting(true, long, true).contains("keychain"));
+        assert!(starting(false, long, true).contains("keychain"));
+        assert!(!starting(true, long, false).contains("keychain"));
     }
 }

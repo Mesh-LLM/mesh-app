@@ -2,12 +2,9 @@
 //!
 //! An engine that shares loads the profile's node key, whoever started it. Two
 //! at once are one node to everyone else, which reaches only one of them, so
-//! this app does not start the second. A client has a key of its own and is no
-//! trouble, and neither is an engine given another key.
+//! this app's own then only uses the mesh. A client has a key of its own and is
+//! no trouble, and neither is an engine given another key.
 use std::path::{Path, PathBuf};
-
-pub const REFUSED: &str =
-    "This computer already shares on Mesh, started outside this app. Stop that one, or turn sharing off here.";
 
 /// Only a clear answer counts: an engine that cannot be read or asked blocks
 /// nothing, and does not hide the others. `ours` is the console port of this

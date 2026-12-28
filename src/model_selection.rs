@@ -93,6 +93,10 @@ const RUNGS: [(&str, u64, u64, bool); 3] = [
     (SMALL, 16, 6, false),
 ];
 
+/// The free memory, in GB, that a model waits for on a machine without a card
+/// that holds one.
+pub const FREE_FOR_A_MODEL: u64 = RUNGS[RUNGS.len() - 1].2;
+
 /// Memory of its own a graphics card needs for each recipe: the weights, the
 /// engine's tenth on top, and room for context. The largest keeps the budget it
 /// has on a Mac, which is more than that. The engine keeps to the card, so the

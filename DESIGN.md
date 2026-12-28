@@ -177,10 +177,10 @@ abort does not take the tray down with it.
 A node started from the command line, or as a service, uses the same profile and
 other ports. An engine that shares loads the profile's node key, so two would be
 one node to the Mesh. Before sharing, the tray asks each live engine for its
-node id and refuses to start next to one that has ours. It looks again every 15
-seconds, as it does for a port in use, so sharing resumes soon after the other
-has stopped. With sharing off the engine is a client with a throwaway key, and
-runs beside any other.
+node id. Next to one that has ours it starts a client, which has a throwaway key
+and runs beside any other, so Chat keeps working. It looks again every minute
+while it shares or would like to: ours stops sharing when another starts, and
+shares again once that one has stopped.
 
 ## Installed wallet providers
 

@@ -2,15 +2,23 @@
 //! A durable marker prevents startup after partial deletion or failed settings save.
 use std::path::{Path, PathBuf};
 
+/// The engine writes it when it joins somebody else's private Mesh.
+const MEMBERSHIP: &str = "mesh-adopted-membership.json";
 const STATE: [&str; 4] = [
     "mesh-id",
     "mesh-genesis-policy.json",
-    "mesh-adopted-membership.json",
+    MEMBERSHIP,
     "last-mesh",
 ];
 const MARKER: &str = "private-reset-pending";
 const OTHER_RUNTIME: &str =
     "Another Mesh runtime is active. Quit it before resetting this shared profile.";
+
+/// Whether this computer has been in somebody else's private Mesh, and may
+/// still come back to it.
+pub fn joined_before(profile: &Path) -> bool {
+    profile.join(MEMBERSHIP).exists()
+}
 
 pub fn pending(launcher: &Path) -> bool {
     // A dangling link must also block startup.

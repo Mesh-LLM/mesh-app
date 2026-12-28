@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::time::Duration;
 
 /// Whether something on this computer already answers on `port`.
-pub fn port_taken(port: u16) -> bool {
+fn port_taken(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(
         &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
         Duration::from_millis(100),
@@ -13,17 +13,21 @@ pub fn port_taken(port: u16) -> bool {
     .is_ok()
 }
 
-/// Why the engine could not listen on `port`, if it could not.
-fn port_refusal(port: u16) -> Option<String> {
+/// Why the engine could not listen on `port`, if it could not. Nobody answers
+/// on a port that Windows sets aside, for a virtual machine for example, or
+/// that Unix keeps for the system: only opening it tells.
+pub fn port_error(port: u16) -> Option<ErrorKind> {
     if port_taken(port) {
-        return Some(refusal(port, ErrorKind::AddrInUse));
+        return Some(ErrorKind::AddrInUse);
     }
     let error = std::net::TcpListener::bind(("127.0.0.1", port)).err()?;
-    Some(refusal(port, error.kind()))
+    Some(error.kind())
 }
 
-/// Nobody answers on a port that Windows sets aside, for a virtual machine for
-/// example, or that Unix keeps for the system: only opening it tells.
+fn port_refusal(port: u16) -> Option<String> {
+    port_error(port).map(|error| refusal(port, error))
+}
+
 fn refusal(port: u16, error: ErrorKind) -> String {
     if error == ErrorKind::AddrInUse {
         format!("Port {port} is already in use. Nothing changed.")
