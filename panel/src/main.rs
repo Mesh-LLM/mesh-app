@@ -124,6 +124,7 @@ impl Panel {
             a.active = 2;
             a.tps_tenths = Some(1_660);
         }
+        state.update = std::env::var("MESH_PANEL_PREVIEW_UPDATE").as_deref() == Ok("1");
         if std::env::var("MESH_PANEL_PREVIEW_OFF").as_deref() == Ok("1") {
             state.sharing = false;
             state.serving = None;
@@ -1090,7 +1091,18 @@ impl Render for Panel {
             None => "Free",
         };
         let item = || div().border_t_1().border_color(rgb(palette.line));
-        let mut lines: Vec<Div> = model_row.map(|r| item().child(r)).into_iter().collect();
+        // First in the list: a mesh works best when its machines run the same Mesh.
+        let update_row = st.update.then(|| {
+            row("A new version is out").child(
+                action("update", "Download")
+                    .on_click(cx.listener(|p, _, _, cx| p.act("update", cx))),
+            )
+        });
+        let mut lines: Vec<Div> = update_row
+            .into_iter()
+            .chain(model_row)
+            .map(|r| item().child(r))
+            .collect();
         lines.push(item().child(network));
         let mut unfolding = None;
         let mut section = |s: Section, id, title, now: String, body: Vec<Div>| {

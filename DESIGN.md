@@ -228,7 +228,8 @@ restarting. Under it, one word, one line and two buttons, the filled one being
 the likely next step. What went wrong goes there too, since the end of the list
 is out of sight. Then a flat list: Model, Network, and four folded sections, one
 open at a time (When to share, Use with your agent, Payments, Advanced). Each
-header shows its current setting. Colours are the brand's black and white only,
+header shows its current setting. A line above them all says when a newer version
+can be downloaded, in a published Windows build. Colours are the brand's black and white only,
 with no accent. When the panel opens, or sharing starts, the five arms of the
 mark come in one after the other and join up, in under two seconds. Everything
 else that changes (a section unfolding, the mark lighting up or making room)
@@ -257,5 +258,6 @@ shared only when sunny never starts to share at night. `location` is ignored.
 
 `MESH_PANEL_PREVIEW_OPEN=rules|agent|payments|advanced` unfolds a section in the
 preview, `MESH_PANEL_PREVIEW_OFF=1` shows sharing switched off,
-`MESH_PANEL_PREVIEW_STOPPED=1` an engine that could not start, and
-`MESH_PANEL_PREVIEW_WORKING=1` shows requests running.
+`MESH_PANEL_PREVIEW_STOPPED=1` an engine that could not start,
+`MESH_PANEL_PREVIEW_WORKING=1` shows requests running, and
+`MESH_PANEL_PREVIEW_UPDATE=1` a newer version.

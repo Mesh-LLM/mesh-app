@@ -284,6 +284,7 @@ struct App {
     command_revision: u64,
     /// BTC/USD in cents (0 = unknown), refreshed in the background.
     usd_per_btc: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    newer: mesh_tray::updates::Newer,
 }
 
 /// macOS draws the alpha as a template on light and dark menu bars; elsewhere
@@ -400,6 +401,7 @@ impl App {
             memory_choices: mesh_tray::model_selection::memory_choices(),
             command_revision: 0,
             usd_per_btc: mesh_tray::fx::spawn_refresher(),
+            newer: mesh_tray::updates::watch(),
             root,
             settings,
             pending_settings: None,
@@ -874,6 +876,11 @@ impl App {
                 }
             }
             "compute" => self.toggle_compute(),
+            "update" => {
+                if let Some(Err(e)) = self.newer.page().map(open::that) {
+                    self.action_error = Some(format!("Could not open browser: {e}"));
+                }
+            }
             "login" => {
                 let on = login::enabled() == Some(true);
                 self.action_error = login::set(!on).err();
@@ -990,6 +997,7 @@ impl App {
             spending_error: self.pay.spending_error(),
             usd_per_btc_cents: Some(self.usd_per_btc.load(std::sync::atomic::Ordering::Relaxed))
                 .filter(|c| *c > 0),
+            update: self.newer.page().is_some(),
             activity: self.snapshot.activity.filter(|_| self.snapshot.running),
             tray_pid: std::process::id(),
             quitting: self.quitting(),
