@@ -111,6 +111,52 @@ pub fn let_in_front(tray: u32) {
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(tray) };
 }
 
+/// Bring the question the tray waits on back in front of the panel, if one is
+/// open. The two are separate programs, so a click on the panel can hide it,
+/// and the tray does nothing else until it is answered.
+#[cfg(windows)]
+pub fn question_in_front(tray: u32) -> bool {
+    let question = open_question(tray);
+    // SAFETY: plain call; it does nothing for a window that is gone.
+    !question.is_null()
+        && unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(question);
+            true
+        }
+}
+
+/// The dialog of this process nearest to the front, or null.
+#[cfg(windows)]
+fn open_question(pid: u32) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+    unsafe extern "system" fn look(window: HWND, search: LPARAM) -> i32 {
+        // SAFETY: `search` is the pair below, which outlives EnumWindows.
+        let (pid, found) = unsafe { &mut *(search as *mut (u32, HWND)) };
+        let (mut owner, mut class) = (0, [0u16; 16]);
+        // SAFETY: Windows gives a window it knows, and the buffer's length.
+        let len = unsafe {
+            GetWindowThreadProcessId(window, &mut owner);
+            if owner != *pid || IsWindowVisible(window) == 0 {
+                return 1;
+            }
+            GetClassNameW(window, class.as_mut_ptr(), class.len() as i32)
+        };
+        // The class of every dialog, message box and folder picker.
+        if String::from_utf16_lossy(&class[..len.max(0) as usize]) != "#32770" {
+            return 1;
+        }
+        *found = window;
+        0
+    }
+    let mut search = (pid, std::ptr::null_mut());
+    // SAFETY: `look` only runs during this call.
+    unsafe { EnumWindows(Some(look), &raw mut search as LPARAM) };
+    search.1
+}
+
 fn commands(root: &Path) -> PathBuf {
     root.join("panel-commands")
 }
@@ -215,6 +261,39 @@ mod tests {
         child.wait().unwrap();
         // `child` still holds the ended process, so its id is not reused.
         assert!(!alive(pid));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_question_that_is_open_is_found() {
+        use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            MessageBoxW, PostMessageW, MB_OK, WM_CLOSE,
+        };
+        let me = std::process::id();
+        let mut session = 0;
+        // SAFETY: writes the one number it is given.
+        unsafe { ProcessIdToSessionId(me, &mut session) };
+        // No window opens in the session of the services, which SSH also uses.
+        if session == 0 {
+            return;
+        }
+        assert!(open_question(me).is_null());
+        assert!(!question_in_front(me));
+        let question = std::thread::spawn(|| {
+            let text: Vec<u16> = "Mesh test\0".encode_utf16().collect();
+            // SAFETY: the text ends with a zero and outlives the box.
+            unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), text.as_ptr(), MB_OK) }
+        });
+        let opened = std::time::Instant::now();
+        while open_question(me).is_null() && opened.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(question_in_front(me));
+        // SAFETY: the box is open until this closes it.
+        unsafe { PostMessageW(open_question(me), WM_CLOSE, 0, 0) };
+        question.join().unwrap();
+        assert!(open_question(me).is_null());
     }
 
     #[test]
