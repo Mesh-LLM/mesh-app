@@ -197,6 +197,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let guard = lock_profile(root.path()).unwrap();
         assert!(lock_profile(root.path()).is_err());
+        // Not only closed: a program another test starts right then would hold
+        // the lock on Unix, until it is running.
+        fs2::FileExt::unlock(&guard).unwrap();
         drop(guard);
         assert!(lock_profile(root.path()).is_ok());
     }
