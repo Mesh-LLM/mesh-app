@@ -3,9 +3,16 @@
 //! go to sleep during either. Nothing is asked for on other systems.
 use std::time::{Duration, Instant};
 
+/// Whether this PC can be kept awake at all.
+pub const SUPPORTED: bool = cfg!(windows);
+
 /// Work that gets no further for this long is stuck, and no reason to stay
 /// awake.
 const STUCK: Duration = Duration::from_secs(15 * 60);
+
+/// Sharing stops for a moment when the engine restarts with a change. A PC
+/// nobody has touched for hours would go to sleep right then.
+const RESTART: Duration = Duration::from_secs(2 * 60);
 
 /// Windows ties the request to the thread that makes it: one thread must do all
 /// the calls, and its end drops the request.
@@ -14,17 +21,30 @@ pub struct Awake {
     held: bool,
     /// What is being done and how far it is, and since when that has not moved.
     work: Option<(String, Instant)>,
+    /// When the user last wanted this PC on.
+    stay: Option<Instant>,
 }
 
 impl Awake {
     /// `work` tells what is being done and how far it is, `None` that nothing
-    /// is. The battery is not emptied for it.
-    pub fn follow(&mut self, work: Option<String>) {
-        let hold = self.moves(work, Instant::now()) && !crate::presence::on_battery();
+    /// is. `stay`: the user wants this PC on now, whatever it does. The battery
+    /// is not emptied for either.
+    pub fn follow(&mut self, work: Option<String>, stay: bool) {
+        let now = Instant::now();
+        let hold =
+            (self.moves(work, now) | self.stays(stay, now)) && !crate::presence::on_battery();
         if hold != self.held {
             self.held = hold;
             imp::hold(hold);
         }
+    }
+
+    fn stays(&mut self, stay: bool, now: Instant) -> bool {
+        if stay {
+            self.stay = Some(now);
+        }
+        self.stay
+            .is_some_and(|last| now.duration_since(last) < RESTART)
     }
 
     fn moves(&mut self, work: Option<String>, now: Instant) -> bool {
@@ -74,6 +94,17 @@ mod tests {
         assert!(awake.moves(work("2%"), start + STUCK));
         assert!(!awake.moves(None, start + STUCK));
         assert!(awake.moves(work("2%"), start + STUCK * 3), "another one");
+    }
+
+    #[test]
+    fn a_pc_that_stays_on_does_so_through_a_restart_of_the_engine() {
+        let mut awake = Awake::default();
+        let start = Instant::now();
+        assert!(!awake.stays(false, start));
+        assert!(awake.stays(true, start));
+        assert!(awake.stays(false, start + RESTART - Duration::from_secs(1)));
+        assert!(!awake.stays(false, start + RESTART));
+        assert!(awake.stays(true, start + RESTART * 2));
     }
 
     #[cfg(windows)]

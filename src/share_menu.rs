@@ -59,6 +59,20 @@ impl ShareControl {
         self.gate.allows()
     }
 
+    /// As if the conditions had just said this.
+    #[cfg(test)]
+    pub fn say(&mut self, result: Result<(), String>) {
+        self.gate = Gate::starting(result);
+    }
+
+    /// Nothing but somebody at this computer pauses sharing.
+    pub fn waits_for_you_to_leave(&self) -> bool {
+        self.gate
+            .status()
+            .as_ref()
+            .is_err_and(|why| why == share_rules::IN_USE)
+    }
+
     /// Handle a `share:` click; returns the new rules to save, if any.
     pub fn click(&mut self, id: &str, current: &ShareRules) -> Option<ShareRules> {
         let next = current.after(id)?;

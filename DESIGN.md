@@ -265,6 +265,12 @@ weather and IP location requests. Older settings with `spare_power` turn the
 hours window on, 10:00 to 15:00 unless other hours were chosen, so a machine that
 shared only when sunny never starts to share at night. `location` is ignored.
 
+The same section keeps a Windows PC on while it shares, switched on from the
+start: Windows counts the keyboard and the mouse, not the work done for others,
+and a PC that sleeps shares nothing. The screen still turns off, and on battery
+the PC can sleep. Nothing holds it while sharing is off or paused, except when it
+only waits for the user to leave.
+
 `MESH_PANEL_PREVIEW_OPEN=rules|agent|payments|advanced` unfolds a section in the
 preview, `MESH_PANEL_PREVIEW_OFF=1` shows sharing switched off,
 `MESH_PANEL_PREVIEW_STOPPED=1` an engine that could not start,
