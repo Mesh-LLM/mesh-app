@@ -1,15 +1,18 @@
-//! When to share compute: optional time-of-day and busy-machine conditions that
-//! pause the user's "Share compute" choice without changing it. Separate from
-//! payments; the only effect is whether the engine serves.
+//! When to share compute: optional conditions (time of day, a game, the
+//! battery, somebody at the computer, a busy machine) that pause the user's
+//! "Share compute" choice without changing it. Separate from payments; the only
+//! effect is whether the engine serves.
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-/// A changed answer must hold this many consecutive checks (15s apart) before
-/// it flips sharing, so a single odd evaluation (e.g. a clock edge) does not.
+/// A changed answer must hold this many consecutive checks before it flips
+/// sharing, so a single odd evaluation (e.g. a clock edge) does not.
 pub const STABLE_CHECKS: u32 = 2;
 /// After the Mac was last seen under pressure, stay paused this long. Serving
 /// can itself add load, so a short calm right after stopping is not enough.
 pub const YIELD_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+/// A game that went quiet may be loading, or the next one may be starting.
+pub const GAME_COOLDOWN: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(from = "SavedRules")]
@@ -19,6 +22,13 @@ pub struct ShareRules {
     pub hours: Hours,
     /// Pause while this Mac is under memory or thermal pressure.
     pub yield_busy: bool,
+    /// Pause while a game runs. On from the start where games can be seen:
+    /// otherwise the first thing sharing does is slow somebody's game down.
+    pub yield_games: bool,
+    /// Pause on battery power; on from the start for the same reason.
+    pub yield_battery: bool,
+    /// Share only while nobody is using this computer.
+    pub only_away: bool,
 }
 
 impl Default for ShareRules {
@@ -30,6 +40,9 @@ impl Default for ShareRules {
                 end: 15 * 60,
             },
             yield_busy: false,
+            yield_games: crate::gaming::SUPPORTED,
+            yield_battery: crate::presence::SUPPORTED,
+            only_away: false,
         }
     }
 }
@@ -41,6 +54,9 @@ struct SavedRules {
     hours_on: bool,
     hours: Hours,
     yield_busy: bool,
+    yield_games: bool,
+    yield_battery: bool,
+    only_away: bool,
     /// "Only when sunny", which older versions read from the weather.
     spare_power: bool,
 }
@@ -52,6 +68,9 @@ impl Default for SavedRules {
             hours_on: rules.hours_on,
             hours: rules.hours,
             yield_busy: rules.yield_busy,
+            yield_games: rules.yield_games,
+            yield_battery: rules.yield_battery,
+            only_away: rules.only_away,
             spare_power: false,
         }
     }
@@ -65,13 +84,16 @@ impl From<SavedRules> for ShareRules {
             hours_on: saved.hours_on || saved.spare_power,
             hours: saved.hours,
             yield_busy: saved.yield_busy,
+            yield_games: saved.yield_games,
+            yield_battery: saved.yield_battery,
+            only_away: saved.only_away,
         }
     }
 }
 
 impl ShareRules {
     pub fn any(&self) -> bool {
-        self.hours_on || self.yield_busy
+        self.hours_on || self.yield_busy || self.yield_games || self.yield_battery || self.only_away
     }
 }
 
@@ -120,19 +142,26 @@ pub fn parse_hours(text: &str) -> Result<Hours, String> {
 }
 
 /// What the conditions currently say. `None` means unknown.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Readings {
     /// Local minutes since midnight.
     pub minute: Option<u16>,
     /// Why the Mac is (or recently was) under pressure.
     pub pressure: Option<&'static str>,
+    /// What somebody is (or just was) doing with the graphics card.
+    pub playing: Option<String>,
+    pub on_battery: bool,
+    /// Somebody is using this computer.
+    pub in_use: bool,
 }
 
 impl Readings {
-    /// Clock only, so it can decide at launch without blocking.
-    pub fn clock() -> Self {
+    /// What can be read at once, so launch can decide without blocking.
+    pub fn quick() -> Self {
         Self {
             minute: Some(local_minute()),
+            on_battery: crate::presence::on_battery(),
+            in_use: !crate::presence::away(),
             ..Default::default()
         }
     }
@@ -142,6 +171,15 @@ impl Readings {
 pub fn evaluate(rules: &ShareRules, now: Readings) -> Result<(), String> {
     if rules.hours_on && now.minute.is_some_and(|m| !rules.hours.contains(m)) {
         return Err(format!("Paused: outside {}", rules.hours.label()));
+    }
+    if rules.yield_battery && now.on_battery {
+        return Err(format!("Paused: {} is on battery", crate::THIS_COMPUTER));
+    }
+    if let Some(why) = now.playing.filter(|_| rules.yield_games) {
+        return Err(format!("Paused: {why}"));
+    }
+    if rules.only_away && now.in_use {
+        return Err("Paused: shares when you are away".into());
     }
     if let Some(why) = now.pressure.filter(|_| rules.yield_busy) {
         return Err(format!("Paused: {} is busy ({why})", crate::THIS_COMPUTER));
@@ -213,30 +251,61 @@ impl Gate {
     }
 }
 
+/// A reason to pause, look after look.
+#[derive(Default)]
+struct Seen {
+    /// Seen at the last look too.
+    before: bool,
+    /// What is remembered, and when it was last seen.
+    last: Option<(String, Instant)>,
+}
+
+impl Seen {
+    /// What is seen now, or was within the last `keep`. A single look is not
+    /// remembered: it would count again at the next one, and one short peak
+    /// would pass for the [`STABLE_CHECKS`] it takes to pause.
+    fn look(&mut self, seen: Option<String>, now: Instant, keep: Duration) -> Option<String> {
+        self.last.take_if(|(_, at)| now.duration_since(*at) >= keep);
+        if let Some(why) = seen.as_ref().filter(|_| self.before || self.last.is_some()) {
+            self.last = Some((why.clone(), now));
+        }
+        self.before = seen.is_some();
+        seen.or_else(|| self.last.as_ref().map(|(why, _)| why.clone()))
+    }
+}
+
 /// Background sampler for the readings that need remembering.
 #[derive(Default)]
 pub struct Sampler {
-    /// Last time the Mac was seen under pressure, and why.
+    /// Last time this computer was seen under pressure, and why.
     busy: Option<(&'static str, Instant)>,
+    games: crate::gaming::Watch,
+    game: Seen,
     /// The last reading let sharing run, so this Mac is likely serving.
     sharing: bool,
 }
 
 impl Sampler {
-    pub fn sample(&mut self, rules: &ShareRules) -> Readings {
-        Readings {
-            minute: Some(local_minute()),
-            pressure: if rules.yield_busy {
-                self.pressure(crate::pressure::now(self.sharing), Instant::now())
-            } else {
-                None
-            },
+    /// `root` holds `mesh-app.toml`, where the user says what is no game.
+    pub fn new(root: std::path::PathBuf) -> Self {
+        Self {
+            games: crate::gaming::Watch::new(root),
+            ..Self::default()
         }
     }
 
-    /// Record whether the last reading let sharing run.
-    pub fn set_sharing(&mut self, sharing: bool) {
-        self.sharing = sharing;
+    pub fn sample(&mut self, rules: &ShareRules) -> Readings {
+        let now = Instant::now();
+        let mut readings = Readings::quick();
+        if rules.yield_busy {
+            let seen = crate::pressure::now(self.sharing);
+            readings.pressure = self.pressure(seen, now);
+        }
+        if rules.yield_games {
+            let seen = self.games.playing();
+            readings.playing = self.game.look(seen, now, GAME_COOLDOWN);
+        }
+        readings
     }
 
     /// Pressure now, or within [`YIELD_COOLDOWN`] of the last sighting.
@@ -248,6 +317,11 @@ impl Sampler {
             .filter(|(_, at)| now.duration_since(*at) < YIELD_COOLDOWN)
             .map(|(why, _)| why)
     }
+
+    /// Record whether the last reading let sharing run.
+    pub fn set_sharing(&mut self, sharing: bool) {
+        self.sharing = sharing;
+    }
 }
 
 #[cfg(test)]
@@ -257,13 +331,28 @@ mod tests {
     fn read(minute: u16) -> Readings {
         Readings {
             minute: Some(minute),
-            pressure: None,
+            ..Default::default()
         }
     }
 
     #[test]
     fn no_rules_always_share() {
         assert!(evaluate(&ShareRules::default(), read(0)).is_ok());
+    }
+
+    #[test]
+    fn every_saved_rule_comes_back() {
+        let rules = ShareRules::default();
+        let changed = ShareRules {
+            hours_on: !rules.hours_on,
+            hours: parse_hours("8-18").unwrap(),
+            yield_busy: !rules.yield_busy,
+            yield_games: !rules.yield_games,
+            yield_battery: !rules.yield_battery,
+            only_away: !rules.only_away,
+        };
+        let saved = serde_json::to_string(&changed).unwrap();
+        assert_eq!(serde_json::from_str::<ShareRules>(&saved).unwrap(), changed);
     }
 
     #[test]
@@ -311,7 +400,7 @@ mod tests {
             pressure: Some("memory pressure"),
             ..read(0)
         };
-        assert!(evaluate(&rules, busy).is_ok(), "rule off");
+        assert!(evaluate(&rules, busy.clone()).is_ok(), "rule off");
         rules.yield_busy = true;
         assert!(rules.any());
         assert_eq!(
@@ -329,6 +418,68 @@ mod tests {
         let calm = t0 + YIELD_COOLDOWN - Duration::from_secs(1);
         assert_eq!(sampler.pressure(None, calm), Some("running hot"));
         assert_eq!(sampler.pressure(None, t0 + YIELD_COOLDOWN), None);
+    }
+
+    #[test]
+    fn one_short_peak_does_not_pause_and_a_game_seen_twice_does() {
+        let game = Some("a game is running");
+        let rules = ShareRules {
+            yield_games: true,
+            ..Default::default()
+        };
+        // One look every five seconds, as the app takes them.
+        let pauses = |looks: &[Option<&'static str>]| {
+            let (mut seen, mut gate) = (Seen::default(), Gate::default());
+            let mut now = Instant::now();
+            for look in looks {
+                now += Duration::from_secs(5);
+                let playing = seen.look(look.map(String::from), now, GAME_COOLDOWN);
+                gate.observe(evaluate(&rules, Readings { playing, ..read(0) }));
+            }
+            !gate.allows()
+        };
+        assert!(!pauses(&[game]));
+        assert!(!pauses(&[game, None, None, None]));
+        assert!(!pauses(&[game, None, game, None]));
+        assert!(pauses(&[game, game]));
+        // Quiet for a moment, as while a level loads.
+        assert!(pauses(&[game, game, None, None, None]));
+    }
+
+    #[test]
+    fn games_battery_and_presence_pause_only_when_asked() {
+        let off = ShareRules {
+            yield_games: false,
+            yield_battery: false,
+            ..Default::default()
+        };
+        assert!(!off.any());
+        let now = Readings {
+            playing: Some("a game is running (eldenring)".into()),
+            on_battery: true,
+            in_use: true,
+            ..read(0)
+        };
+        assert!(evaluate(&off, now.clone()).is_ok());
+        let with = |change: fn(&mut ShareRules)| {
+            let mut rules = off.clone();
+            change(&mut rules);
+            assert!(rules.any());
+            assert!(evaluate(&rules, read(0)).is_ok(), "nothing to pause for");
+            evaluate(&rules, now.clone()).unwrap_err()
+        };
+        assert_eq!(
+            with(|r| r.yield_games = true),
+            "Paused: a game is running (eldenring)"
+        );
+        assert_eq!(
+            with(|r| r.yield_battery = true),
+            format!("Paused: {} is on battery", crate::THIS_COMPUTER)
+        );
+        assert_eq!(
+            with(|r| r.only_away = true),
+            "Paused: shares when you are away"
+        );
     }
 
     #[test]

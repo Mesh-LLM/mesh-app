@@ -1,11 +1,14 @@
-//! Share-when control: time-of-day and busy-Mac conditions that pause
-//! sharing without changing the user's Share compute choice.
+//! Share-when control: the conditions that pause sharing without changing the
+//! user's Share compute choice.
 use mesh_tray::share_rules::{self, Gate, Readings, Sampler, ShareRules};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-/// How often the conditions are re-evaluated.
-const CHECK_EVERY: Duration = Duration::from_secs(15);
+/// How often the conditions are re-evaluated. Faster where games are looked
+/// for: whoever starts one should not play the first minute beside a model.
+const CHECK_EVERY: Duration =
+    Duration::from_secs(if mesh_tray::gaming::SUPPORTED { 5 } else { 15 });
 
 pub struct ShareControl {
     gate: Gate,
@@ -16,15 +19,16 @@ pub struct ShareControl {
 }
 
 impl ShareControl {
-    pub fn new(rules: &ShareRules) -> Self {
+    pub fn new(rules: &ShareRules, root: &Path) -> Self {
         let (rules_tx, rules_rx) = mpsc::channel::<ShareRules>();
         let (tx, results) = mpsc::channel();
         let first = rules.clone();
-        // Launch decides from the clock alone; the first full reading, taken
-        // at once in the background, then decides without debounce.
-        let mut sampler = Sampler::default();
-        let gate = Gate::starting(share_rules::evaluate(&first, Readings::clock()));
+        let root = root.to_path_buf();
+        // Launch decides from what is read at once; the first full reading,
+        // taken in the background, then decides without debounce.
+        let gate = Gate::starting(share_rules::evaluate(&first, Readings::quick()));
         std::thread::spawn(move || {
+            let mut sampler = Sampler::new(root);
             let mut rules = first;
             loop {
                 let now = sampler.sample(&rules);
@@ -60,6 +64,9 @@ impl ShareControl {
         let mut next = current.clone();
         match id {
             "share:yield" => next.yield_busy = !next.yield_busy,
+            "share:games" => next.yield_games = !next.yield_games,
+            "share:battery" => next.yield_battery = !next.yield_battery,
+            "share:away" => next.only_away = !next.only_away,
             "share:hours" => next.hours_on = !next.hours_on,
             // From the panel's inline controls: set the window directly.
             _ if id.starts_with("share:hours=") => {

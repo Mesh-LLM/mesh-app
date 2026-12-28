@@ -107,6 +107,7 @@ impl Panel {
             console_port: 3232,
             memory_choices: vec![8, 12, 16, 24],
             show_host: true,
+            at_login: cfg!(windows).then_some(false),
             spending: Some(panel_ipc::Spending::default()),
             automatic_model: Some(LADDER[1].model.into()),
             available_models: LADDER[1..].iter().map(|r| r.model.into()).collect(),
@@ -728,6 +729,33 @@ impl Render for Panel {
             .when(rules.hours_on, |d| {
                 d.child(hours_editor(palette, rules.hours, cx))
             })
+            .when(mesh_tray::presence::SUPPORTED, |d| {
+                d.child(
+                    switch("away", "Only when you are away", rules.only_away)
+                        .on_click(cx.listener(|p, _, _, cx| p.act("share:away", cx))),
+                )
+            })
+            .when(rules.only_away, |d| {
+                d.child(muted(
+                    palette,
+                    format!(
+                        "After {} minutes without the keyboard or mouse.",
+                        mesh_tray::presence::AWAY_AFTER.as_secs() / 60
+                    ),
+                ))
+            })
+            .when(mesh_tray::gaming::SUPPORTED, |d| {
+                d.child(
+                    switch("games", "Pause while a game runs", rules.yield_games)
+                        .on_click(cx.listener(|p, _, _, cx| p.act("share:games", cx))),
+                )
+            })
+            .when(mesh_tray::presence::has_battery(), |d| {
+                d.child(
+                    switch("battery", "Pause on battery", rules.yield_battery)
+                        .on_click(cx.listener(|p, _, _, cx| p.act("share:battery", cx))),
+                )
+            })
             .when(mesh_tray::pressure::SUPPORTED, |d| {
                 d.child(
                     switch(
@@ -736,6 +764,12 @@ impl Render for Panel {
                         rules.yield_busy,
                     )
                     .on_click(cx.listener(|p, _, _, cx| p.act("share:yield", cx))),
+                )
+            })
+            .when_some(st.at_login, |d, on| {
+                d.child(
+                    switch("login", "Start Mesh when you sign in", on)
+                        .on_click(cx.listener(|p, _, _, cx| p.act("login", cx))),
                 )
             });
 
@@ -1033,6 +1067,8 @@ impl Render for Panel {
 
         let rules_now = if rules.hours_on {
             rules.hours.label()
+        } else if rules.only_away {
+            "When you are away".into()
         } else {
             "Any time".into()
         };

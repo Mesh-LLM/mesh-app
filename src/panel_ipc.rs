@@ -14,6 +14,8 @@ pub struct State {
     /// Limits this machine can offer, smallest first.
     pub memory_choices: Vec<u16>,
     pub show_host: bool,
+    /// Mesh starts at sign-in; `None` where that is not offered.
+    pub at_login: Option<bool>,
     pub goose_available: bool,
     pub pi_available: bool,
     pub rules: crate::share_rules::ShareRules,

@@ -76,7 +76,10 @@ On Apple Silicon, Inkling 2 Mini (sparse MoE, 8 of 128 experts per token) requir
 least 128 GiB total RAM and 26 GiB of available-memory budget. Gemma 4 12B is the default on 64-GiB
 machines; its floor remains 24 GiB with a 12-GiB budget. Qwen3.5-4B is the
 16-GiB tier with a 6-GiB budget. Memory pressure can select a smaller tier.
-Non-accelerated platforms retain the small-model recipe.
+On a Windows PC with at least 16 GB of memory, a graphics card with memory of
+its own decides first. The desktop keeps a sixteenth of the card, and out of the
+rest Inkling 2 Mini needs 26 GiB, Gemma 4 12B 10 GiB and Qwen3.5-4B 5 GiB.
+Without such a card, and on Linux, the small-model recipe is the only one.
 
 This is the tray's Private-mode policy only. Public still delegates model
 selection to the engine's `serve --auto` policy. An explicit `[[models]]`

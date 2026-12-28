@@ -1,5 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
-use mesh_tray::{identity, settings};
+use mesh_tray::{identity, login, settings};
 mod invites;
 use mesh_tray::lifecycle;
 #[cfg(target_os = "macos")]
@@ -132,6 +132,14 @@ fn take_profile(root: &std::path::Path) -> Result<Option<std::fs::File>, String>
     }
 }
 
+/// Whether the engine must be replaced: it was started to share (`shared`) and
+/// should not (`share`), the other way round, or with another model. A pause
+/// does not wait for a model that is still loading, which is when it slows a
+/// game down most. Anything else lets the start finish.
+fn out_of_step(shared: bool, share: bool, model_changed: bool, starting: bool) -> bool {
+    (shared && !share) || (!starting && (shared != share || model_changed))
+}
+
 /// What to say of an engine that stopped by itself and is started again after
 /// `wait`. `no_files`: it could not download what it needs.
 fn stopped_text(code: &str, no_files: bool, wait: Duration) -> String {
@@ -179,6 +187,8 @@ struct App {
     log_mark: u64,
     open_when_ready: Option<&'static str>,
     exit: bool,
+    /// Started by the system at sign-in: nobody asked for a window.
+    at_login: bool,
     pay: pay_menu::Payments,
     share: share_menu::ShareControl,
     /// Whether the running engine was started serving.
@@ -267,7 +277,8 @@ impl App {
                 }
             }
         });
-        let share = share_menu::ShareControl::new(&settings.share_rules);
+        let app = mesh_tray::app_config::AppConfig::load(&root);
+        let share = share_menu::ShareControl::new(&settings.share_rules, &root);
         Self {
             share,
             spawned_share: false,
@@ -275,7 +286,7 @@ impl App {
             other_engine: None,
             next_look: Instant::now(),
             spawned_model: None,
-            app: mesh_tray::app_config::AppConfig::load(&root),
+            app,
             applied_price: None,
             published: None,
             raise: 0,
@@ -311,6 +322,7 @@ impl App {
             log_mark: 0,
             open_when_ready: None,
             exit: false,
+            at_login: false,
             // Side-effect free file check; the wallet itself is Mesh's.
             pay: pay_menu::Payments::new(settings::mesh_profile().ok()),
         }
@@ -344,7 +356,9 @@ impl App {
             _tray: tray,
         });
         self.start();
-        let _ = open_panel();
+        if !self.at_login {
+            let _ = open_panel();
+        }
         Ok(())
     }
 
@@ -683,6 +697,10 @@ impl App {
                 }
             }
             "compute" => self.toggle_compute(),
+            "login" => {
+                let on = login::enabled() == Some(true);
+                self.action_error = login::set(!on).err();
+            }
             "public" => self.change_mode(settings::Connection::Automatic),
             "private" => self.change_mode(settings::Connection::Private { invite: None }),
             "invite" => self.invite(),
@@ -773,6 +791,7 @@ impl App {
             memory_limit_gb: self.settings.memory_limit_gb,
             memory_choices: self.memory_choices.clone(),
             show_host: self.settings.show_host,
+            at_login: login::enabled(),
             rules: self.settings.share_rules.clone(),
             preferences: self.app.clone(),
             automatic_model: self.automatic_model.clone(),
@@ -1028,8 +1047,7 @@ impl App {
 
     /// Restart the engine when a rule flips whether it should serve.
     fn follow_share_rules(&mut self) {
-        let idle = self.child.is_some()
-            && self.started.is_none()
+        let settled = self.child.is_some()
             && self.stopping.is_none()
             && self.pending_settings.is_none()
             && !self.resetting;
@@ -1040,7 +1058,9 @@ impl App {
             && !self.config_models
             && chosen.is_some()
             && chosen != self.spawned_model.as_deref();
-        if idle && (self.effective_share() != self.spawned_share || model_changed) {
+        let share = self.effective_share();
+        let starting = self.started.is_some();
+        if settled && out_of_step(self.spawned_share, share, model_changed, starting) {
             self.queue_settings(self.settings.clone());
         }
     }
@@ -1342,7 +1362,8 @@ fn main() {
         if args == [lifecycle::ENGINE_ARG] {
             return lifecycle::run_engine_process();
         }
-        if !args.is_empty() {
+        let at_login = args == [login::ARG];
+        if !args.is_empty() && !at_login {
             return Err("Unsupported Mesh app arguments".into());
         }
         let root = settings::data_root()?;
@@ -1350,7 +1371,11 @@ fn main() {
         // Opened twice, often because Windows hides new tray icons: show the one
         // that is running.
         let Some(_profile_lock) = take_profile(&root)? else {
-            return mesh_tray::panel_ipc::send(&root, "panel");
+            return if at_login {
+                Ok(())
+            } else {
+                mesh_tray::panel_ipc::send(&root, "panel")
+            };
         };
         // Clicks from a panel that outlived the last tray are not for this one.
         mesh_tray::panel_ipc::take_commands(&root);
@@ -1368,13 +1393,16 @@ fn main() {
         }
         capture_logs(&root)?;
         let settings = settings::Settings::load(&root)?;
-        desktop::run(App::new(root, settings))
+        let mut app = App::new(root, settings);
+        app.at_login = at_login;
+        desktop::run(app)
     })();
     if let Err(error) = result {
         eprintln!("{}{error}", mesh_tray::startup_log::LAST_WORDS);
         // Without a console that line goes nowhere. The engine and its plugins
-        // are started with arguments and have the tray to speak for them.
-        if cfg!(windows) && std::env::args().len() == 1 {
+        // are started with other arguments, and the tray speaks for them.
+        let app = std::env::args().skip(1).all(|arg| arg == login::ARG);
+        if cfg!(windows) && app {
             native::notice("Mesh could not start", &error);
         }
         std::process::exit(1);
@@ -1397,7 +1425,11 @@ mod transaction_tests {
     }
     use super::*;
     fn app(root: &std::path::Path) -> App {
-        App::new(root.into(), settings::Settings::default())
+        let mut settings = settings::Settings::default();
+        // What this machine is doing must not decide a test.
+        settings.share_rules.yield_games = false;
+        settings.share_rules.yield_battery = false;
+        App::new(root.into(), settings)
     }
     #[test]
     fn unexpected_exits_keep_retrying_slower_and_quit_cancels_it() {
@@ -1800,6 +1832,28 @@ mod transaction_tests {
         app.give_way();
         assert_eq!(stop.try_recv(), Ok(()));
         assert!(!app.quitting(), "it waits for the other one to stop");
+    }
+
+    #[test]
+    fn a_pause_does_not_wait_for_the_model_to_load() {
+        for starting in [true, false] {
+            assert!(out_of_step(true, false, false, starting));
+            assert_eq!(out_of_step(false, true, false, starting), !starting);
+            assert_eq!(out_of_step(true, true, true, starting), !starting);
+            assert!(!out_of_step(true, true, false, starting));
+            assert!(!out_of_step(false, false, false, starting));
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        let (engine, _stop, _done) = Engine::fixture();
+        app.child = Some(engine);
+        app.started = Some(Instant::now());
+        app.spawned_share = true;
+        app.spawned_model = None;
+        // As a rule that says stop does, through `effective_share`.
+        app.settings.share_compute = false;
+        app.follow_share_rules();
+        assert!(app.stopping.is_some() && app.pending_settings.is_some());
     }
 
     #[test]

@@ -235,11 +235,25 @@ else that changes (a section unfolding, the mark lighting up or making room)
 takes a quarter of a second, can be reversed midway, and is skipped when the
 system asks for reduced motion. The controls never wait for an animation.
 
-When to share holds the hours window and, where the app can read it (macOS), the
-busy-machine pause. The sunshine condition was removed, with its weather and IP
-location requests. Older settings with `spare_power` turn the hours window on,
-10:00 to 15:00 unless other hours were chosen, so a machine that shared only when
-sunny never starts to share at night. `location` is ignored.
+When to share holds the conditions that pause sharing, each shown only where the
+app can read it: the hours window everywhere, the busy-machine pause on macOS,
+and on Windows a running game, battery power, and sharing only when nobody is at
+the computer, whichever account they use. The game and battery pauses start
+switched on, because the first thing sharing would otherwise do on a Windows PC
+is slow a game down or empty a laptop. A game is a program with a window from a
+store's folder, one in exclusive full screen, or any other that keeps the
+graphics card busy; browsers, the desktop and Mesh itself never count. When only one card of the PC can hold a model, only what
+runs on that card counts. Two looks five seconds apart must agree, a model still
+loading is stopped too, and a game is over once it has been gone for two
+minutes. `mesh.log` names each program that looked like one; one that is no game
+goes in `not_games = ["program.exe"]` in `mesh-app.toml`, which Mesh reads again
+while a game pauses it. Everything is read on this computer and nothing about it is sent anywhere. The
+section also holds, on Windows, starting Mesh at sign-in: a value under the
+user's `Run` key, off until asked for, that opens no window and respects the
+startup list in Windows' settings. The sunshine condition was removed, with its
+weather and IP location requests. Older settings with `spare_power` turn the
+hours window on, 10:00 to 15:00 unless other hours were chosen, so a machine that
+shared only when sunny never starts to share at night. `location` is ignored.
 
 `MESH_PANEL_PREVIEW_OPEN=rules|agent|payments|advanced` unfolds a section in the
 preview, `MESH_PANEL_PREVIEW_OFF=1` shows sharing switched off,
