@@ -2,7 +2,8 @@ name: Follow mesh-llm release
 
 # Daily: when Mesh-LLM/mesh-llm publishes a newer release than the commit
 # Mesh.app pins, move the pin to that release's commit, run the same checks
-# as Rust CI, commit the pin to main and start a published macOS release.
+# as Rust CI on macOS and Windows, commit the pin to main and start a published
+# release.
 # A pin that fails the checks is not committed; the run fails instead.
 on:
   schedule:
@@ -17,18 +18,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  bump:
+  pin:
     runs-on: macos-15
-    timeout-minutes: 90
-    permissions:
-      contents: write # commit the new pin to main
-      actions: write # dispatch release-macos.yml
+    timeout-minutes: 20
     env:
       GH_TOKEN: ${{ github.token }}
+    outputs:
+      bump: ${{ steps.latest.outputs.bump }}
+      tag: ${{ steps.latest.outputs.tag }}
+      sha: ${{ steps.latest.outputs.sha }}
+      base: ${{ steps.base.outputs.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
+
+      - id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Compare pin with latest mesh-llm release
         id: latest
@@ -48,8 +54,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         if: steps.latest.outputs.bump == 'true'
-        with:
-          components: rustfmt, clippy
 
       - name: Move the pin
         if: steps.latest.outputs.bump == 'true'
@@ -62,20 +66,66 @@ jobs:
           cargo update -p mesh-llm-sdk
           test "$(python3 scripts/release-inputs.py)" = "$NEW"
 
-      - name: Rust CI checks
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: steps.latest.outputs.bump == 'true'
-        run: |
-          set -euo pipefail
-          cargo fmt --check
-          cargo build --locked
-          cargo test --locked
-          cargo clippy --locked --all-targets -- -D warnings
+        with:
+          name: engine-pin
+          path: |
+            Cargo.toml
+            Cargo.lock
+          if-no-files-found: error
 
+  # A push by GITHUB_TOKEN starts no Rust CI, so nothing else checks the pin.
+  check:
+    name: Check (${{ matrix.os }})
+    needs: pin
+    if: needs.pin.outputs.bump == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      # As in ci.yml: the engine's debug symbols alone would fill a runner.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.pin.outputs.base }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: engine-pin
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --check
+      - run: cargo build --locked
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  commit:
+    needs: [pin, check]
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: write # commit the new pin to main
+      actions: write # dispatch release-macos.yml
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # The commit that was checked: if main has moved since, the push fails.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.pin.outputs.base }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: engine-pin
       - name: Commit pin and start release
-        if: steps.latest.outputs.bump == 'true'
         env:
-          TAG: ${{ steps.latest.outputs.tag }}
-          NEW: ${{ steps.latest.outputs.sha }}
+          TAG: ${{ needs.pin.outputs.tag }}
+          NEW: ${{ needs.pin.outputs.sha }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
