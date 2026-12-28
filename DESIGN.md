@@ -133,8 +133,10 @@ panel interaction, accessibility and actual unload/rejoin need a human trial.
 Reset settings replaces Retry startup. This supersedes the earlier “no separate
 Start Over” design: Mic requested a genuinely fresh private membership boundary.
 It first disables paying, removes model prices and verifies both via the owned
-runtime's API. Then it requests shutdown and waits for successful completion,
-including past the warning deadline. An error is not evidence of shutdown.
+runtime's API. Without the payments plugin, which is only installed with a
+wallet, there is nothing to disable. Then it requests shutdown and waits for
+successful completion, including past the warning deadline. An error is not
+evidence of shutdown.
 
 Only after a successful stop, Reset removes `mesh-id`,
 `mesh-genesis-policy.json`, `mesh-adopted-membership.json` and `last-mesh`.

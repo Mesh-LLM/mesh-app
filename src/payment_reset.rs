@@ -4,6 +4,11 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub fn disable(client: &Client) -> Result<(), String> {
+    // Without the payments plugin this Mesh neither pays nor charges. One that
+    // is there but does not answer may still do both, so that stays an error.
+    if !client.has_plugin().map_err(|e| format!("{e:?}"))? {
+        return Ok(());
+    }
     disable_with(|command| client.execute(command).map_err(|e| format!("{e:?}")))
 }
 
@@ -40,6 +45,31 @@ mod tests {
     fn policy() -> Value {
         json!({"mode":"free_only", "daily_budget_msat":null, "spent_today_msat":12,
             "remaining_daily_budget_msat":0})
+    }
+
+    /// An engine that answers one request, then is gone.
+    fn engine(plugins: &'static str) -> Client {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0; 1024]);
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{plugins}",
+                plugins.len()
+            );
+        });
+        client
+    }
+
+    #[test]
+    fn without_the_payments_plugin_there_is_nothing_to_turn_off() {
+        assert_eq!(disable(&engine(r#"[{"name":"blobstore"}]"#)), Ok(()));
+        // One that failed to start still counts.
+        let failed = engine(r#"[{"name":"pay-lightning","status":"error"}]"#);
+        assert_eq!(failed.has_plugin(), Ok(true));
     }
 
     #[test]

@@ -247,6 +247,30 @@ fn engine_error(response: ureq::Response) -> Option<String> {
         .map(|s| s.chars().take(300).collect())
 }
 
+/// The body of a 200, or why there is none.
+fn read<T: serde::de::DeserializeOwned>(
+    answer: Result<ureq::Response, ureq::Error>,
+) -> Result<T, Error> {
+    let response = answer.map_err(|error| match error {
+        ureq::Error::Status(404 | 501, _) => Error::Unavailable,
+        ureq::Error::Status(code, response) => Error::Rejected(code, engine_error(response)),
+        ureq::Error::Transport(_) => Error::Transport,
+    })?;
+    if response.status() != 200 {
+        return Err(Error::Rejected(response.status(), engine_error(response)));
+    }
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(MAX_RESPONSE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Transport)?;
+    if bytes.len() as u64 > MAX_RESPONSE {
+        return Err(Error::InvalidResponse);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)
+}
+
 pub struct Client {
     port: u16,
     agent: ureq::Agent,
@@ -266,38 +290,31 @@ impl Client {
         }
     }
 
+    /// Whether the engine has the payments plugin, running or not. The app only
+    /// installs it once the user wants to pay or to be paid.
+    pub fn has_plugin(&self) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct Plugin {
+            name: String,
+        }
+        let url = format!("http://127.0.0.1:{}/api/plugins", self.port);
+        let plugins: Vec<Plugin> = read(self.agent.get(&url).call())?;
+        Ok(plugins.iter().any(|plugin| plugin.name == PLUGIN))
+    }
+
     pub fn execute<T: serde::de::DeserializeOwned>(&self, command: &Command) -> Result<T, Error> {
         validate(command)?;
         let body =
             serde_json::to_string(command).map_err(|_| Error::InvalidInput("Invalid command"))?;
-        let response = self
-            .agent
-            .post(&format!(
-                "http://127.0.0.1:{}/api/plugins/{PLUGIN}/tools/{OPERATION}",
-                self.port
-            ))
-            .set("Content-Type", "application/json")
-            .send_string(&body)
-            .map_err(|error| match error {
-                ureq::Error::Status(404 | 501, _) => Error::Unavailable,
-                ureq::Error::Status(code, response) => {
-                    Error::Rejected(code, engine_error(response))
-                }
-                ureq::Error::Transport(_) => Error::Transport,
-            })?;
-        if response.status() != 200 {
-            return Err(Error::Rejected(response.status(), engine_error(response)));
-        }
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take(MAX_RESPONSE + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| Error::Transport)?;
-        if bytes.len() as u64 > MAX_RESPONSE {
-            return Err(Error::InvalidResponse);
-        }
-        serde_json::from_slice(&bytes).map_err(|_| Error::InvalidResponse)
+        read(
+            self.agent
+                .post(&format!(
+                    "http://127.0.0.1:{}/api/plugins/{PLUGIN}/tools/{OPERATION}",
+                    self.port
+                ))
+                .set("Content-Type", "application/json")
+                .send_string(&body),
+        )
     }
 }
 

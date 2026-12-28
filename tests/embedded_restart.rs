@@ -94,6 +94,7 @@ fn main() {
                 "no payments plugin is installed"
             );
         }
+        mesh_tray::payment_reset::disable(&client).expect("nothing to turn off without it");
         assert_eq!(std::fs::read(&wallet).unwrap(), wallet_pin);
         assert_eq!(std::fs::read(&seed).unwrap(), seed_fixture);
         if model.is_some() {
