@@ -400,6 +400,10 @@ fn errors(state: &State, own: Option<&String>) -> Vec<String> {
         .collect()
 }
 
+fn requests(n: u64) -> String {
+    format!("{} request{}", sats(n), if n == 1 { "" } else { "s" })
+}
+
 /// What this computer is doing for the mesh now: a word and a line.
 fn headline(state: &State) -> (&'static str, String) {
     if state.quitting {
@@ -422,10 +426,11 @@ fn headline(state: &State) -> (&'static str, String) {
         return ("Not running", state.error.clone().unwrap_or_default());
     }
     let refused = state.activity.and_then(|a| a.refused).map(|r| r.text());
+    let alone = mesh_tray::status::alone(state.activity);
     if !state.sharing {
         let line = if let Some(refused) = refused {
             refused
-        } else if mesh_tray::status::alone(state.activity) {
+        } else if alone {
             mesh_tray::status::ALONE
         } else {
             "Mesh uses models on other computers"
@@ -441,10 +446,11 @@ fn headline(state: &State) -> (&'static str, String) {
     // The models offered are those this machine has room for, whatever is free
     // right now.
     if state.serving.is_none() && state.available_models.is_empty() {
-        return (
-            "Not sharing",
-            format!("No model fits {}", mesh_tray::THIS_COMPUTER),
-        );
+        let mut line = format!("No model fits {}", mesh_tray::THIS_COMPUTER);
+        if !alone {
+            line += ". Mesh uses models on other computers";
+        }
+        return ("Not sharing", line);
     }
     match (state.activity, &state.serving) {
         (Some(a), _) if a.active > 0 => {
@@ -452,16 +458,15 @@ fn headline(state: &State) -> (&'static str, String) {
                 .tps_tenths
                 .map(|t| format!(" · {}.{} tok/s", t / 10, t % 10))
                 .unwrap_or_default();
-            let s = if a.active == 1 { "" } else { "s" };
             (
                 "Working",
-                format!("Answering {} request{s}{speed}", a.active),
+                format!("Answering {}{speed}", requests(a.active)),
             )
         }
         (_, None) => ("Not sharing yet", "No model loaded yet".into()),
         (Some(a), _) if refused.is_none() && a.completed > 0 => (
             "Sharing",
-            format!("{} requests answered since launch", sats(a.completed)),
+            format!("{} answered since launch", requests(a.completed)),
         ),
         _ => ("Sharing", refused.unwrap_or("Ready for requests").into()),
     }
@@ -1725,6 +1730,9 @@ mod tests {
         };
         state.activity = Some(activity);
         assert_eq!(headline(&state).1, "1,200 requests answered since launch");
+        activity.completed = 1;
+        state.activity = Some(activity);
+        assert_eq!(headline(&state).1, "1 request answered since launch");
         let refused = mesh_tray::status::Refused::Clock;
         activity.refused = Some(refused);
         state.activity = Some(activity);
@@ -1769,6 +1777,9 @@ mod tests {
             ..Default::default()
         };
         let small = format!("No model fits {}", mesh_tray::THIS_COMPUTER);
+        let of_others = format!("{small}. Mesh uses models on other computers");
+        assert_eq!(headline(&state), ("Not sharing", of_others));
+        state.activity = Some(Default::default());
         assert_eq!(headline(&state), ("Not sharing", small));
         // Its engine config can still name a model that fits.
         state.waiting = Some("Loading Qwen3-0.6B…".into());

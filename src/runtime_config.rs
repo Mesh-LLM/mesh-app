@@ -33,8 +33,8 @@ fn contents() -> String {
      reasoning_enabled = \"off\"\n\
      reasoning_format = \"hidden\"\n\
      \n\
-     # Two requests at a time instead of the runtime's four: a shared Mac\n\
-     # stays usable and cooler, and the mesh routes the rest elsewhere.\n\
+     # Two requests at a time instead of the runtime's four: a shared\n\
+     # computer stays usable and cooler, and the mesh routes the rest elsewhere.\n\
      [gpu]\n\
      parallel = 2\n"
         .to_string()
