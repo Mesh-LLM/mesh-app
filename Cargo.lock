@@ -6661,6 +6661,7 @@ dependencies = [
  "clipboard-win",
  "dirs 6.0.0",
  "ed25519-dalek",
+ "embed-resource",
  "fs2",
  "gtk",
  "libc",

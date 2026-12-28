@@ -113,6 +113,16 @@ pub struct Engine {
     result: Option<String>,
 }
 
+/// `PATH` with the program's folder first, for the Visual C++ files that the
+/// package carries. The engine is loaded in a way that looks for what its DLLs
+/// need in System32, then in `PATH`, and never beside the program.
+#[cfg(windows)]
+fn path_from(exe: &Path, path: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    let path = path.unwrap_or_default();
+    let folder = exe.parent().map(Path::to_path_buf);
+    std::env::join_paths(folder.into_iter().chain(std::env::split_paths(&path))).unwrap_or(path)
+}
+
 impl Engine {
     /// A child process cannot leak state into the tray, so a replacement is
     /// always safe to start once the previous child has exited.
@@ -122,7 +132,10 @@ impl Engine {
 
     pub fn start(spec: EngineSpec) -> Result<Self, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let mut child = Command::new(exe)
+        let mut command = Command::new(&exe);
+        #[cfg(windows)]
+        command.env("PATH", path_from(&exe, std::env::var_os("PATH")));
+        let mut child = command
             .arg(ENGINE_ARG)
             // Per-child filtering the in-process engine could not do: these
             // must never reach the engine from the tray's environment.
@@ -360,6 +373,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn the_engine_looks_in_the_programs_folder_before_the_rest_of_path() {
+        let path = path_from(
+            Path::new(r"C:\Mesh\mesh-tray.exe"),
+            Some(r"C:\Windows;C:\Tools".into()),
+        );
+        assert_eq!(path, r"C:\Mesh;C:\Windows;C:\Tools");
+    }
 
     #[tokio::test]
     async fn eof_during_startup_stops_exactly_once() {
