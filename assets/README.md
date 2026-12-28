@@ -15,5 +15,7 @@ panel already shows below it.
 - `Mesh.icns` is the macOS application icon, the same tile at 1024 px. It is
   copied into Contents/Resources before signing and referenced by
   CFBundleIconFile.
+- `panel.png` is the picture in the main README: the panel on Windows, with
+  sample numbers.
 - `Mesh.ico` is the same tile at Windows sizes, for the panel window and its
   taskbar button.
