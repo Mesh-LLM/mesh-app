@@ -38,17 +38,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo build --locked
-      # embedded_restart needs an engine that starts as a child process and a
-      # Reset that works, which Windows does not have yet.
-      - run: cargo test --locked ${{ runner.os == 'Windows' && '--lib --bins' || '' }}
+      - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Windows tray executable
+      - name: Packaging scripts
+        if: runner.os != 'Linux'
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+        shell: bash
+      # Built apart, as in the justfile: together they would unify features.
+      - name: Windows programs
         if: runner.os == 'Windows'
-        run: cargo build --locked --release
+        run: |
+          cargo build --locked --release -p mesh-tray
+          cargo build --locked --release -p mesh-panel
+      # To try a change, not to install: the console page is not built here, so
+      # Chat opens on nothing. Release Windows makes the package.
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
-          name: mesh-tray-windows-x86_64
+          name: mesh-windows-x64
           # The tray opens its settings with mesh-panel.exe, next to it.
           path: |
             target/release/mesh-tray.exe

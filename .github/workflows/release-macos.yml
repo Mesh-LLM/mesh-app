@@ -27,6 +27,8 @@ jobs:
       contents: write # Explicit opt-in release publication below.
     runs-on: macos-15
     timeout-minutes: 180
+    outputs:
+      app_version: ${{ steps.meta.outputs.app_version }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -278,3 +280,42 @@ jobs:
           if [[ -f "$RUNNER_TEMP/build.keychain-db" ]]; then
             security delete-keychain "$RUNNER_TEMP/build.keychain-db"
           fi
+
+  # The same commit for Windows, built while the Mac one is.
+  windows:
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    uses: ./.github/workflows/release-windows.yml
+
+  # Apart from the builds: this job can write, and runs no code but its own. The
+  # macOS release does not wait for Windows, and stays if Windows fails.
+  publish-windows:
+    needs: [macos-arm64, windows]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: Mesh-${{ needs.macos-arm64.outputs.app_version }}-windows-x64-UNSIGNED
+          path: out
+
+      - name: Add to the release
+        env:
+          APP_VERSION: ${{ needs.macos-arm64.outputs.app_version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="build-${APP_VERSION}"
+          [[ "$GITHUB_REF" != refs/tags/v* ]] || tag="$GITHUB_REF_NAME"
+          # Run again for the same commit, the new files replace the old ones.
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber out/*.zip out/*.exe out/*.sha256
+          line="On Windows, open the setup program. It isn't signed yet, so Windows warns before it starts."
+          notes="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json body --jq .body)"
+          [[ "$notes" == *"$line"* ]] || notes+=$'\n\n'"$line"
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "Mesh $APP_VERSION" --notes "$notes"
+          [[ "$GITHUB_REF" != refs/tags/v* ]] || exit 0
+          # Stable URL for the README: releases/download/dev-latest/Mesh-windows-x64-UNSIGNED-setup.exe
+          setup=Mesh-windows-x64-UNSIGNED-setup.exe
+          cp "out/Mesh-${APP_VERSION}-windows-x64-UNSIGNED-setup.exe" "$setup"
+          sha256sum "$setup" > "$setup.sha256"
+          gh release upload dev-latest --repo "$GITHUB_REPOSITORY" --clobber "$setup" "$setup.sha256"

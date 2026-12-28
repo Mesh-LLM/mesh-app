@@ -1,0 +1,161 @@
+name: Release Windows
+
+# Builds the package, and publishes nothing. Release macOS calls it and adds the
+# files to the release it makes; on demand, they stay on the page of the run.
+# Nothing is signed yet: file names say so.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # tomllib and hashlib.file_digest, in our scripts, need 3.11.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Resolve versions
+        id: meta
+        run: |
+          set -euo pipefail
+          sha="$(python3 scripts/release-inputs.py)"
+          app_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)-dev.${GITHUB_SHA:0:9}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            app_version="${GITHUB_REF_NAME#v}"
+          fi
+          {
+            echo "engine_commit=$sha"
+            echo "app_version=$app_version"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out engine source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: Mesh-LLM/mesh-llm
+          ref: ${{ steps.meta.outputs.engine_commit }}
+          path: engine-src
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+
+      - name: Install engine UI package manager
+        run: |
+          set -euo pipefail
+          manager="$(node -p 'require("./engine-src/mesh/crates/mesh-llm-ui/package.json").packageManager')"
+          [[ "$manager" =~ ^pnpm@[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          npm install --global "$manager"
+          pnpm --version
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+      # The console page is embedded at build time, from the exact engine
+      # dependency Cargo resolved.
+      - name: Build the console page
+        run: |
+          set -euo pipefail
+          ui="$(cargo metadata --locked --format-version 1 | python3 -c 'import json,sys,pathlib; print(pathlib.Path(next(p["manifest_path"] for p in json.load(sys.stdin)["packages"] if p["name"] == "mesh-llm-ui")).parent.as_posix())')"
+          MESH_LLM_BUILD_PROFILE=release "$ui/../../scripts/build-ui.sh" "$ui"
+
+      # Built apart, as in the justfile: together they would unify features.
+      - name: Build both programs
+        env:
+          MESH_APP_VERSION: ${{ steps.meta.outputs.app_version }}
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          cargo build --locked --release -p mesh-tray
+          cargo build --locked --release -p mesh-panel
+          test -z "$(git diff -- Cargo.toml Cargo.lock)"
+
+      - name: Package
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          ENGINE_COMMIT: ${{ steps.meta.outputs.engine_commit }}
+        run: |
+          set -euo pipefail
+          runtime="$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' \
+            -find 'VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll' | tr -d '\r' | sort -V | tail -1)"
+          python3 scripts/package-windows.py target/release out \
+            --version "$APP_VERSION" --engine-commit "$ENGINE_COMMIT" \
+            --redist "$(dirname "$(dirname "$(cygpath -u "$runtime")")")"
+          # Full paths: Inno Setup looks for relative ones beside the script.
+          iscc="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          MSYS_NO_PATHCONV=1 "$iscc" "/DAppVersion=$APP_VERSION" \
+            "/DSource=$(cygpath -aw out/Mesh)" "/O$(cygpath -aw out)" packaging/windows/mesh.iss
+          cd out
+          setup="Mesh-${APP_VERSION}-windows-x64-UNSIGNED-setup.exe"
+          sha256sum --binary "$setup" | sed 's/ \*/  /' > "$setup.sha256"
+
+      # A silent install and a look at what Windows was told, then an update and
+      # a removal with Mesh open. Private and not sharing: this machine joins no
+      # mesh and downloads no model.
+      - name: Install, update and remove
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.app_version }}
+        shell: pwsh
+        run: |
+          $setup = Resolve-Path "out/Mesh-$env:APP_VERSION-windows-x64-UNSIGNED-setup.exe"
+          $app = "$env:LOCALAPPDATA\Programs\Mesh"
+          $data = "$env:USERPROFILE\.mesh-app"
+          $silent = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+          function Open-Mesh {
+            Start-Process "$app\mesh-tray.exe"
+            # The engine is a second mesh-tray.exe.
+            foreach ($i in 1..60) {
+              if (@(Get-Process mesh-tray -ErrorAction SilentlyContinue).Count -ge 2) { return }
+              Start-Sleep 1
+            }
+            Get-Content "$data\mesh.log" -Tail 40 -ErrorAction SilentlyContinue | Out-Host
+            throw 'Mesh did not open with its engine'
+          }
+          function Assert-Closed($after) {
+            if (Get-Process mesh-tray, mesh-panel -ErrorAction SilentlyContinue) { throw "Mesh is still open after $after" }
+          }
+          Start-Process $setup -ArgumentList $silent -Wait
+          foreach ($name in (Get-ChildItem out/Mesh).Name) {
+            $want = (Get-FileHash "out/Mesh/$name").Hash
+            if ((Get-FileHash "$app\$name").Hash -ne $want) { throw "$name was not installed as built" }
+          }
+          if ((Get-Item "$app\mesh-tray.exe").VersionInfo.ProductVersion -ne $env:APP_VERSION) { throw 'wrong version' }
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          Set-ItemProperty $run -Name Mesh -Value "`"$app\mesh-tray.exe`" --at-login"
+          New-Item -ItemType Directory -Force $data | Out-Null
+          '{"share_compute":false,"connection":{"mode":"private","invite":null}}' | Set-Content "$data\launcher.json"
+          Open-Mesh
+          $update = Start-Process $setup -ArgumentList $silent -Wait -PassThru
+          if ($update.ExitCode -ne 0) { throw "the update failed with code $($update.ExitCode)" }
+          Assert-Closed 'an update'
+          Open-Mesh
+          Start-Process "$app\unins000.exe" -ArgumentList $silent -Wait
+          foreach ($i in 1..30) { if (-not (Test-Path "$app\mesh-tray.exe")) { break }; Start-Sleep 1 }
+          Assert-Closed 'the removal'
+          foreach ($name in (Get-ChildItem out/Mesh).Name) {
+            if (Test-Path "$app\$name") { throw "$name is still there after removal" }
+          }
+          if ((Get-Item $run).GetValue('Mesh')) { throw 'Windows would still start a removed app' }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Mesh-${{ steps.meta.outputs.app_version }}-windows-x64-UNSIGNED
+          path: |
+            out/*.zip
+            out/*.exe
+            out/*.sha256
+            out/SHA256.json
+          if-no-files-found: error
