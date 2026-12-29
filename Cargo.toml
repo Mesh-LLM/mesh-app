@@ -23,6 +23,7 @@ toml = { version = "0.8", default-features = false, features = ["parse", "displa
 ureq = { version = "2", default-features = false, features = ["tls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = "0.7"
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 sha2 = "0.10"
 ed25519-dalek = "3"
 tempfile = "3"

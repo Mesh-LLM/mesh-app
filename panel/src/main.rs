@@ -465,9 +465,7 @@ fn headline(state: &State) -> (&'static str, String) {
     if let Some(why) = &state.waiting {
         return ("Not sharing yet", why.clone());
     }
-    // The models offered are those this machine has room for, whatever is free
-    // right now.
-    if state.serving.is_none() && state.available_models.is_empty() {
+    if nothing_fits(state) {
         let mut line = format!("No model fits {}", mesh_tray::THIS_COMPUTER);
         if !alone {
             line += ". Mesh uses models on other computers";
@@ -492,6 +490,17 @@ fn headline(state: &State) -> (&'static str, String) {
         ),
         _ => ("Sharing", refused.unwrap_or("Ready for requests").into()),
     }
+}
+
+/// The models offered are those this machine has room for, whatever is free
+/// right now.
+fn nothing_fits(state: &State) -> bool {
+    state.serving.is_none() && state.available_models.is_empty()
+}
+
+/// There is nothing to stop on a machine too small for any model.
+fn shows_switch(state: &State) -> bool {
+    !state.sharing || state.starting || state.waiting.is_some() || !nothing_fits(state)
 }
 
 /// Automatic is always first. Keep the current explicit choice visible even
@@ -1177,7 +1186,7 @@ impl Render for Panel {
                         toggle("chat", "Open chat", st.sharing)
                             .on_click(cx.listener(|p, _, _, cx| p.act("chat", cx))),
                     )
-                    .child(
+                    .children(shows_switch(&st).then(|| {
                         toggle(
                             "compute",
                             if st.sharing {
@@ -1193,8 +1202,8 @@ impl Render for Panel {
                         )
                         // Mesh takes this one while it starts, not the others.
                         .disabled(st.busy && !(st.starting && st.sharing))
-                        .on_click(cx.listener(|p, _, _, cx| p.act("compute", cx))),
-                    ),
+                        .on_click(cx.listener(|p, _, _, cx| p.act("compute", cx)))
+                    })),
             );
         let model_row = st
             .sharing
@@ -1664,8 +1673,8 @@ fn capture_preview(output: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        arm_at, arrival, errors, fold_name, headline, height, model_choices, px, step_name,
-        still_true, Palette, Panel, State, ARMS, BUSY, LADDER, OPENING,
+        arm_at, arrival, errors, fold_name, headline, height, model_choices, px, shows_switch,
+        step_name, still_true, Palette, Panel, State, ARMS, BUSY, LADDER, OPENING,
     };
 
     #[test]
@@ -1832,15 +1841,21 @@ mod tests {
         assert_eq!(headline(&state), ("Not sharing", of_others));
         state.activity = Some(Default::default());
         assert_eq!(headline(&state), ("Not sharing", small));
+        assert!(!shows_switch(&state), "nothing to stop");
+        state.sharing = false;
+        assert!(shows_switch(&state));
+        state.sharing = true;
         // Its engine config can still name a model that fits.
         state.waiting = Some("Loading Qwen3-0.6B…".into());
         assert_eq!(
             headline(&state),
             ("Not sharing yet", "Loading Qwen3-0.6B…".into())
         );
+        assert!(shows_switch(&state));
         state.waiting = None;
         state.serving = Some("Qwen3 0.6B".into());
         assert_eq!(headline(&state).0, "Sharing");
+        assert!(shows_switch(&state));
         // Short of free memory just now, with nothing picked: not too small.
         state.serving = None;
         state.available_models = vec![LADDER[2].model.into()];
