@@ -308,6 +308,15 @@ fn remove_earlier(ours: Option<&Path>) {
     }
 }
 
+/// Remove the engine files this app downloaded, when it is uninstalled. Not the
+/// ones another program runs, or that came from elsewhere.
+pub fn remove_ours(root: &Path) {
+    let file = root.join(OURS);
+    if let Ok(cache) = native::default_native_runtime_cache() {
+        remove_all_but(&cache, &file, "");
+    }
+}
+
 fn remove_all_but(cache: &native::NativeRuntimeCache, file: &Path, current: &str) {
     let list = downloaded(file);
     let mut left = list.clone();
@@ -502,6 +511,10 @@ mod tests {
         assert!(theirs.exists() && now.exists());
         assert!(!cache.root().join("1.1.0").exists(), "nothing else in it");
         assert_eq!(downloaded(&file), [current]);
+        // Uninstalled: none is current any more.
+        remove_all_but(&cache, &file, "");
+        assert!(theirs.exists() && !now.exists());
+        assert!(downloaded(&file).is_empty());
 
         // A list somebody edited names nothing outside the folder.
         ours("..", "elsewhere");

@@ -185,6 +185,9 @@ fn opened_alone(exe: &std::path::Path) -> Result<(), String> {
 /// Told to the app by its installer: make the Mesh that is open quit.
 const QUIT_ARG: &str = "--quit";
 
+/// Told to the app by its uninstaller, once no Mesh is open.
+const CLEAN_ARG: &str = "--remove-engine-files";
+
 /// Ask the Mesh that is open, if any, to quit, and wait until it has: Windows
 /// neither replaces nor removes programs that run.
 fn quit_open_mesh(root: &std::path::Path, patience: Duration) -> Result<(), String> {
@@ -1854,6 +1857,10 @@ fn main() {
         }
         if args == [QUIT_ARG] {
             return quit_open_mesh(&settings::data_root()?, QUIT_PATIENCE);
+        }
+        if args == [CLEAN_ARG] {
+            mesh_tray::engine_runtime::remove_ours(&settings::data_root()?);
+            return Ok(());
         }
         let at_login = args == [login::ARG];
         if !args.is_empty() && !at_login {

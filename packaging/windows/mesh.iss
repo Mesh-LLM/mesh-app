@@ -49,7 +49,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\mesh-tray.exe"; Description: "Open Mesh"; Flags: nowait postinstall skipifsilent
 
 ; Removing the app keeps ~\.mesh-app and ~\.mesh-llm: they hold the user's
-; settings, identity and wallet, which cannot be made again.
+; settings, identity and wallet, which cannot be made again. The models stay
+; too, in a folder that other programs use.
 
 [Code]
 const
@@ -95,12 +96,18 @@ begin
     SuppressibleMsgBox(OtherOpen, mbInformation, MB_OK, IDOK);
 end;
 
-// Once the user has said yes, and before anything is removed.
+// Once the user has said yes, and before anything is removed. The app knows
+// which engine files it downloaded, up to 900 MB outside its own folder.
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
 begin
-  if (CurUninstallStep = usUninstall) and not MeshIsClosed() then
+  if CurUninstallStep <> usUninstall then
+    Exit;
+  if not MeshIsClosed() then
   begin
     SuppressibleMsgBox(StillOpen, mbError, MB_OK, IDOK);
     Abort();
   end;
+  Exec(ExpandConstant('{app}\mesh-tray.exe'), '--remove-engine-files', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
