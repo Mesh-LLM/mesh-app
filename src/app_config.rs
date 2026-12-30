@@ -86,15 +86,20 @@ pub fn path(root: &Path) -> PathBuf {
 /// Windows refuses a file while another program, such as a backup, holds it:
 /// that passes, and says nothing of what is in the file.
 pub(crate) fn read_patiently(file: &Path) -> std::io::Result<String> {
+    patiently(|| std::fs::read_to_string(file))
+}
+
+/// It refuses to have the file replaced as well.
+pub(crate) fn patiently<T>(mut act: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     use std::io::ErrorKind::{InvalidData, NotFound};
     let mut tries = 20;
     loop {
-        match std::fs::read_to_string(file) {
+        match act() {
             Err(e) if tries > 0 && !matches!(e.kind(), NotFound | InvalidData) => {
                 tries -= 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            read => return read,
+            done => return done,
         }
     }
 }
@@ -147,7 +152,7 @@ impl AppConfig {
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
         let tmp = path(root).with_extension("toml.tmp");
         std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path(root)).map_err(|e| e.to_string())
+        patiently(|| std::fs::rename(&tmp, path(root))).map_err(|e| e.to_string())
     }
 
     /// Price to serve `model` at: the saved one, else the ladder suggestion.
