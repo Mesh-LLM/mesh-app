@@ -42,8 +42,10 @@ A PC with Smart App Control turned on refuses it.
 The first time you share, Mesh downloads the engine files your graphics card needs.
 A published build asks GitHub once a day whether a newer one is out, and says so in Settings;
 `MESH_LLM_NO_UPDATE_CHECK=1` turns that off.
+On a connection that Windows marks as metered, it waits before it downloads a model.
 Models go to `%LOCALAPPDATA%\huggingface\hub`, a folder that other programs use too, or to the one
-you choose under **Advanced**. Removing Mesh keeps them, and your settings.
+you choose under **Advanced**. Removing Mesh keeps them, your settings, and the engine
+files in `%LOCALAPPDATA%\mesh-llm`.
 
 ## Development
 

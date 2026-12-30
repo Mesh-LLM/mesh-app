@@ -41,10 +41,33 @@ pub fn can_keep_in(folder: &Path) -> Result<(), String> {
     if let Some((on_network, files)) = drive_of(folder) {
         drive_fits(on_network, &files)?;
     }
+    let synced = ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"];
+    let synced = synced.iter().filter_map(std::env::var_os);
+    if synced
+        .into_iter()
+        .any(|root| is_under(folder, Path::new(&root)))
+    {
+        return Err(
+            "OneDrive would upload the models from this folder. Choose one outside OneDrive."
+                .into(),
+        );
+    }
     let probe = folder.join(format!(".mesh-{}", std::process::id()));
     std::fs::write(&probe, b"")
         .and_then(|()| std::fs::remove_file(&probe))
         .map_err(|e| format!("Mesh can't write to {}: {e}", folder.display()))
+}
+
+/// Whether `folder` is `root` or in it. Windows ignores the case of a path.
+fn is_under(folder: &Path, root: &Path) -> bool {
+    let parts = |path: &Path| -> Vec<_> {
+        let parts = path.components();
+        parts
+            .map(|part| part.as_os_str().to_string_lossy().to_lowercase())
+            .collect()
+    };
+    let root = parts(root);
+    !root.is_empty() && parts(folder).starts_with(&root)
 }
 
 #[cfg(any(windows, test))]
@@ -162,6 +185,13 @@ pub fn missing_space(model: &str) -> Option<u64> {
     short_by(left, fs2::available_space(there).ok()?)
 }
 
+/// Whether some of `model` is still to download. Not when that cannot be told.
+pub fn to_download(model: &str) -> bool {
+    our_hub()
+        .and_then(|hub| left_in(&hub, model))
+        .is_some_and(|left| left > 0)
+}
+
 fn left_in(hub: &Path, model: &str) -> Option<u64> {
     let (folder, hash, size) = file_of(hub, model)?;
     let revision = model.split(['@', ':']).nth(1)?;
@@ -217,6 +247,12 @@ mod tests {
         assert!(drive_fits(false, "NTFS").is_ok() && drive_fits(false, "exFAT").is_ok());
         assert!(drive_fits(false, "FAT32").unwrap_err().contains("4 GB"));
         assert!(drive_fits(true, "NTFS").unwrap_err().contains("network"));
+
+        let drive = here.path().join("OneDrive");
+        assert!(is_under(&drive.join("Documents"), &drive));
+        assert!(is_under(&here.path().join("onedrive"), &drive));
+        assert!(!is_under(&here.path().join("OneDrive2"), &drive));
+        assert!(!is_under(here.path(), Path::new("")));
     }
     use crate::model_selection::{GEMMA, SMALL};
 

@@ -14,6 +14,7 @@ pub mod agent_launch;
 pub mod agent_setup;
 pub mod app_config;
 pub mod awake;
+pub mod data_limit;
 pub mod engine_runtime;
 pub mod fx;
 pub mod gaming;
