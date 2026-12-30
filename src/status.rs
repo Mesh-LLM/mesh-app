@@ -385,6 +385,15 @@ mod tests {
     }
 }
 
+/// The Mesh that the engine is in now.
+pub fn mesh_id(port: u16) -> Option<String> {
+    Some(
+        get(port, "/api/status").ok()?["mesh_id"]
+            .as_str()?
+            .to_owned(),
+    )
+}
+
 /// A fresh read from the retained child, not the pre-restart status snapshot.
 pub fn private_invite(port: u16, pid: u32, owner: &str) -> Result<String, String> {
     let value = get(port, "/api/status")?;

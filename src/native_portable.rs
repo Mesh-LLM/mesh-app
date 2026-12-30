@@ -38,16 +38,15 @@ pub fn copy_text(_: &str) -> Result<(), String> {
 pub fn paste_text() -> Result<String, String> {
     Err("Pasting is not available on this platform.".into())
 }
-/// The macOS share sheet has no cross-platform equivalent here, so sharing
-/// degrades to copying the invite and saying so — the same delivery the tray
-/// offered before the share sheet existed. Gated off macOS: there this file is
+/// The macOS share sheet has no cross-platform equivalent here, so the invite is
+/// copied, and the message says what to do with it. Gated off macOS: there this file is
 /// only pulled in as a test module, and `copy_text` lives in `native.rs`.
 #[cfg(not(target_os = "macos"))]
 pub fn share_text(text: &str) -> Result<(), String> {
     copy_text(text)?;
     notice(
         "Invite copied",
-        "Sharing isn't available here, so it's on your clipboard — paste it to send.",
+        "Paste it in a message to them. In their Mesh, they choose Private, then Join with an invite.",
     );
     Ok(())
 }

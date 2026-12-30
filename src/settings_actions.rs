@@ -23,12 +23,13 @@ impl App {
         } else if matches!(connection, settings::Connection::Private { .. }) {
             (
                 "Switch to Private?",
-                "Restarts Mesh in Private. To explicitly retire saved membership and policy, use Reset settings first. Invitations can be forwarded by anyone who receives them.",
+                "Restarts Mesh in a new private Mesh of your own. Invite people into it, or join theirs with an invite. Anyone who receives an invite can forward it.",
             )
         } else {
+            // The engine takes a new identity each way.
             (
                 "Share with anyone?",
-                "Restarts Mesh in Public, where it serves whoever finds it. Anything outstanding is cancelled.",
+                "Restarts Mesh in Public, where it serves whoever finds it. This ends your private Mesh: going back to Private starts a new one, and everybody needs a new invite.",
             )
         };
         if !native::confirm(title, body, "Change connection") {
@@ -47,7 +48,6 @@ impl App {
                 return;
             }
         }
-        // Forget the launcher invite, not engine membership or issued invites.
         let next = mesh_tray::reset::switching_to(&self.settings, connection);
         self.queue_settings(next);
     }
