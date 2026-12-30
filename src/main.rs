@@ -22,6 +22,11 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 const POLL: Duration = Duration::from_secs(3);
 
+/// How many answers in a row can be missing before the engine counts as silent:
+/// on a busy PC one takes longer than the time it is given.
+const LATE_ANSWERS: u32 = 3;
+const NO_ANSWER: &str = "Mesh does not answer";
+
 /// How long an engine must stay up before its next stop counts as a first one.
 /// It answers before its model is loaded, and a graphics driver can end it
 /// later, every time.
@@ -262,6 +267,9 @@ struct App {
     snapshot: status::Snapshot,
     next_poll: Instant,
     polling: bool,
+    /// Answers missing in a row. Until there are too many, `snapshot` is the
+    /// last one that came.
+    late: u32,
     started: Option<Instant>,
     stopping: Option<Instant>,
     restart_at: Option<Instant>,
@@ -460,6 +468,7 @@ impl App {
             snapshot: status::Snapshot::default(),
             next_poll: Instant::now(),
             polling: false,
+            late: 0,
             started: None,
             stopping: None,
             restart_at: None,
@@ -550,6 +559,7 @@ impl App {
             Ok(child) => {
                 self.child = Some(child);
                 self.up_since = None;
+                self.late = 0;
                 self.started = Some(Instant::now());
                 self.spawned_share = self.effective_share();
             }
@@ -566,6 +576,27 @@ impl App {
                 self.error = Some(retried(&e, wait));
             }
         }
+    }
+
+    /// Whether to keep the last answer: a missing one says nothing of what the
+    /// engine does, and the panel would say that nothing is shared.
+    fn answer_is_late(&mut self, new: &status::Snapshot) -> bool {
+        let known = self.child.is_some() && self.stopping.is_none() && self.snapshot.running;
+        if new.running || !known || self.late >= LATE_ANSWERS {
+            self.late = 0;
+            return false;
+        }
+        self.late += 1;
+        true
+    }
+
+    /// The engine runs and has answered before, but does not any more.
+    fn silent(&self) -> bool {
+        self.child.is_some()
+            && self.up_since.is_some()
+            && !self.snapshot.running
+            && self.stopping.is_none()
+            && self.pending_settings.is_none()
     }
 
     /// The engine answers.
@@ -763,6 +794,9 @@ impl App {
         if self.stopping.is_some() || self.pending_settings.is_some() {
             return "Mesh is restarting…".into();
         }
+        if self.silent() {
+            return NO_ANSWER.into();
+        }
         if self.child.is_none() || !self.snapshot.running {
             if let Some(line) = self
                 .child
@@ -820,6 +854,11 @@ impl App {
     /// The same for the panel, which has room to say what to do.
     fn waiting_and_hint(&self) -> Option<String> {
         use status::Stage;
+        if self.silent() {
+            return Some(format!(
+                "{NO_ANSWER}. If this lasts, choose Restart Mesh under Advanced."
+            ));
+        }
         let line = self.waiting()?;
         if let Some(hold) = &self.hold {
             let hint = hold.hint();
@@ -1105,6 +1144,9 @@ impl App {
         }
         while let Ok(snapshot) = self.rx.try_recv() {
             self.polling = false;
+            if self.answer_is_late(&snapshot) {
+                continue;
+            }
             let known = self.snapshot.model_error.take();
             // A listener is not permission to adopt or display an unrelated instance.
             self.snapshot = if self
@@ -1400,6 +1442,7 @@ impl App {
     /// Whether the engine runs and nothing is about to replace it.
     fn settled(&self) -> bool {
         self.snapshot.running
+            && self.late == 0
             && self.child.is_some()
             && self.stopping.is_none()
             && self.pending_settings.is_none()
@@ -2598,6 +2641,49 @@ mod transaction_tests {
         app.spawned_model = None;
         app.hold = Some(Hold::Memory);
         assert!(app.waiting().is_some() && app.at_work().is_none());
+    }
+
+    #[test]
+    fn one_late_answer_does_not_say_that_nothing_is_shared() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app(root.path());
+        app.polling = true; // Exercise tick without issuing status requests.
+        let (engine, _stop, _done) = Engine::fixture();
+        let pid = engine.id();
+        app.child = Some(engine);
+        let (answers, rx) = std::sync::mpsc::channel();
+        app.rx = rx;
+        let shared = status::Snapshot {
+            running: true,
+            pid: Some(pid),
+            node_state: "serving".into(),
+            serving_models: vec!["m".into()],
+            ..Default::default()
+        };
+        let mut answer = |app: &mut App, snapshot: status::Snapshot| {
+            answers.send(snapshot).unwrap();
+            app.next_poll = Instant::now() + POLL;
+            app.tick();
+        };
+        answer(&mut app, shared.clone());
+        let line = app.status_line();
+        assert!(app.settled());
+
+        for _ in 0..LATE_ANSWERS {
+            answer(&mut app, status::Snapshot::default());
+            assert_eq!(app.status_line(), line);
+            assert_eq!(app.snapshot.serving_models, ["m"]);
+            assert!(!app.settled(), "no reason to restart anything");
+        }
+        answer(&mut app, status::Snapshot::default());
+        assert_eq!(app.status_line(), NO_ANSWER);
+        assert!(app.waiting_and_hint().unwrap().contains("Restart Mesh"));
+
+        // Back, and one that is late again is one again.
+        answer(&mut app, shared);
+        assert_eq!(app.status_line(), line);
+        answer(&mut app, status::Snapshot::default());
+        assert_eq!(app.status_line(), line);
     }
 
     #[test]
