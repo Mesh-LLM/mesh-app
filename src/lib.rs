@@ -33,6 +33,7 @@ pub mod qr;
 pub mod settings;
 pub mod share_rules;
 pub mod status;
+pub mod text_size;
 
 pub mod reset;
 

@@ -100,7 +100,7 @@ impl Panel {
                     .child(
                         Input::new(input)
                             .id("daily-limit")
-                            .w(px(180.))
+                            .w(rems(11.25))
                             .disabled(disabled),
                     )
                     .child(
@@ -167,7 +167,7 @@ impl Panel {
                     .child(
                         Input::new(input)
                             .id("fund-sats")
-                            .w(px(180.))
+                            .w(rems(11.25))
                             .disabled(disabled),
                     )
                     .child(
