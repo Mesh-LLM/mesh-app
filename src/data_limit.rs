@@ -72,9 +72,10 @@ mod tests {
         assert!(!limited(0x10001) && limited(0x20002));
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_says_what_this_connection_costs() {
-        assert!(imp::cost().is_some());
+    fn a_computer_that_cannot_tell_has_no_limit() {
+        // Windows Server has no answer; elsewhere it depends on the network.
+        let cost = imp::cost();
+        assert_eq!(on_this_connection(), cost.is_some_and(limited));
     }
 }
