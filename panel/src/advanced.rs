@@ -185,7 +185,7 @@ impl Panel {
                             Input::new(&api)
                                 .id("api-port")
                                 .aria_label("API port")
-                                .w(px(96.))
+                                .w(rems(6.))
                                 .disabled(busy),
                         ),
                     )
@@ -194,7 +194,7 @@ impl Panel {
                             Input::new(&console)
                                 .id("console-port")
                                 .aria_label("Console port")
-                                .w(px(96.))
+                                .w(rems(6.))
                                 .disabled(busy),
                         ),
                     )

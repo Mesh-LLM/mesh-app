@@ -722,11 +722,19 @@ fn clock() -> f32 {
         .as_secs_f32()
 }
 
+/// Read once: a change in Windows shows the next time the panel opens.
+fn text_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(mesh_tray::text_size::factor)
+}
+
 fn accent_theme(cx: &mut App) {
     use gpui_kit::component::Theme;
     Theme::update(cx, |theme| {
         let p = Palette::new(theme.is_dark());
         let (ink, paper) = (rgb(p.text), rgb(p.bg));
+        theme.font_size = px(16. * text_scale());
+        theme.mono_font_size = px(13. * text_scale());
         theme.background = paper.into();
         theme.foreground = ink.into();
         theme.muted_foreground = rgb(p.muted).into();
@@ -820,7 +828,13 @@ fn hours_editor(
                     .accessibility_label(step_name(which, &fmt(value), -1))
                     .on_click(cx.listener(step(-1))),
             )
-            .child(div().w(px(44.)).flex().justify_center().child(fmt(value)))
+            .child(
+                div()
+                    .w(rems(2.75))
+                    .flex()
+                    .justify_center()
+                    .child(fmt(value)),
+            )
             .child(
                 action((which, 1usize), "+")
                     .accessibility_label(step_name(which, &fmt(value), 1))
@@ -872,7 +886,7 @@ fn fold(
         )
 }
 
-const ROW: Pixels = px(46.);
+const ROW: Rems = rems(2.875);
 
 /// One line of the list: a title, then its control on the right.
 fn row(title: &'static str) -> Div {
@@ -1120,7 +1134,7 @@ impl Render for Panel {
             window.request_animation_frame();
         }
         let glow = lit * (1. - pulse * 0.3 * (1. - (clock() * 2.6).cos()));
-        let big = |b: Button| b.large().flex_1().h(px(42.)).rounded(px(10.));
+        let big = |b: Button| b.large().flex_1().h(rems(2.625)).rounded(px(10.));
         let toggle = |id, text, primary: bool| {
             big(Button::new(id).label(text))
                 .map(|b| if primary { b.primary() } else { b.outline() })
@@ -1168,7 +1182,7 @@ impl Render for Panel {
             .child(
                 div()
                     .pt(between(18., 8.))
-                    .text_size(px(22.))
+                    .text_size(rems(1.375))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
@@ -1508,9 +1522,16 @@ impl Render for Panel {
 /// How tall the panel opens, given what the taskbar leaves of the screen. The
 /// title bar and the edge come on top of it, except on macOS, where the panel
 /// is drawn under them: a small screen would otherwise lose the title bar.
-fn height(room: Option<Pixels>) -> f32 {
+fn height(room: Option<Pixels>, scale: f32) -> f32 {
     let frame = if cfg!(target_os = "macos") { 0. } else { 40. };
-    room.map_or(640., |room| (f32::from(room) - frame).clamp(240., 640.))
+    let wanted = 640. * scale;
+    room.map_or(wanted, |room| (f32::from(room) - frame).clamp(240., wanted))
+}
+
+/// How wide the panel opens: larger text needs more room, if there is any.
+fn width(room: Option<Pixels>, scale: f32) -> f32 {
+    let wanted = 420. * scale;
+    room.map_or(wanted, |room| f32::from(room).clamp(420., wanted))
 }
 
 /// Scroll down just enough to show the whole of `line`, never past its own title.
@@ -1568,8 +1589,13 @@ fn main() {
     };
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
-        let room = cx.primary_display().map(|d| d.visible_bounds().size.height);
-        let bounds = Bounds::centered(None, size(px(420.), px(height(room))), cx);
+        let room = cx.primary_display().map(|d| d.visible_bounds().size);
+        let scale = text_scale();
+        let size = size(
+            px(width(room.map(|room| room.width), scale)),
+            px(height(room.map(|room| room.height), scale)),
+        );
+        let bounds = Bounds::centered(None, size, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -1719,7 +1745,8 @@ fn capture_preview(output: &str) {
 mod tests {
     use super::{
         arm_at, arrival, errors, fold_name, headline, height, model_choices, price_now, px, shift,
-        shows_switch, step_name, still_true, Palette, Panel, State, ARMS, BUSY, LADDER, OPENING,
+        shows_switch, step_name, still_true, width, Palette, Panel, State, ARMS, BUSY, LADDER,
+        OPENING,
     };
 
     #[test]
@@ -1735,11 +1762,17 @@ mod tests {
 
     #[test]
     fn the_title_bar_stays_on_a_small_screen() {
-        let frame = 640. - height(Some(px(640.)));
-        assert_eq!(height(None), 640.);
-        assert_eq!(height(Some(px(1040.))), 640., "1080p at 100%");
+        let frame = 640. - height(Some(px(640.)), 1.);
+        assert_eq!(height(None, 1.), 640.);
+        assert_eq!(height(Some(px(1040.)), 1.), 640., "1080p at 100%");
         // 1366 x 768 at 125%, less the taskbar.
-        assert_eq!(height(Some(px(566.))), 566. - frame);
+        assert_eq!(height(Some(px(566.)), 1.), 566. - frame);
+        // Larger text, up to the size of the screen.
+        assert_eq!(height(Some(px(1040.)), 1.5), 960.);
+        assert_eq!(height(Some(px(1040.)), 2.25), 1040. - frame);
+        assert_eq!(width(Some(px(1920.)), 1.), 420.);
+        assert_eq!(width(Some(px(1920.)), 1.5), 630.);
+        assert_eq!(width(Some(px(800.)), 2.25), 800.);
     }
 
     #[test]
