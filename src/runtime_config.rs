@@ -25,8 +25,12 @@ pub enum Config {
 /// are the engine's own documented schema (`docs/USAGE.md`,
 /// `[defaults.request_defaults]`), not a second settings product. `[gpu]
 /// parallel` caps concurrent lanes for the whole node.
-fn contents() -> String {
-    "# Written by Mesh on first run. It is your file now: edit it freely, and\n\
+///
+/// Beside a small graphics card the engine only counts the card's memory, and
+/// waits for another computer to take the rest of the model, for ever. Without
+/// a card the same PC runs that model from the processor, so it does here too.
+fn contents(card_too_small: bool) -> String {
+    let mut text = "# Written by Mesh on first run. It is your file now: edit it freely, and\n\
      # Mesh will not rewrite it. `mesh-llm config validate` checks your edits.\n\
      \n\
      [defaults.request_defaults]\n\
@@ -37,7 +41,18 @@ fn contents() -> String {
      # computer stays usable and cooler, and the mesh routes the rest elsewhere.\n\
      [gpu]\n\
      parallel = 2\n"
-        .to_string()
+        .to_string();
+    if card_too_small {
+        text += "\n\
+     # The graphics card of this PC was too small for a model when Mesh first\n\
+     # ran, so models use the processor and the PC's memory. Remove the next\n\
+     # line and the last two after putting in a bigger card.\n\
+     host_ram_offload = true\n\
+     \n\
+     [defaults.hardware]\n\
+     gpu_layers = 0\n";
+    }
+    text
 }
 
 /// Write a starting config if this machine has none. Never touches an existing
@@ -56,7 +71,7 @@ pub fn ensure_first_run(profile: &Path) -> Result<Config, String> {
             {
                 Ok(mut file) => {
                     use std::io::Write;
-                    file.write_all(contents().as_bytes())
+                    file.write_all(contents(crate::model_selection::card_too_small()).as_bytes())
                         .map_err(|e| e.to_string())?;
                     Ok(Config::Created(path))
                 }
@@ -122,6 +137,19 @@ mod tests {
             Config::Existing(path.clone())
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), mine);
+    }
+
+    #[test]
+    fn a_card_too_small_for_a_model_leaves_it_to_the_processor() {
+        let read = |small| toml::from_str::<toml::Value>(&contents(small)).unwrap();
+        let small = read(true);
+        assert_eq!(small["gpu"]["parallel"].as_integer(), Some(2));
+        assert_eq!(small["gpu"]["host_ram_offload"].as_bool(), Some(true));
+        let hardware = &small["defaults"]["hardware"];
+        assert_eq!(hardware["gpu_layers"].as_integer(), Some(0));
+        let usual = read(false);
+        assert!(usual["gpu"].get("host_ram_offload").is_none());
+        assert!(usual["defaults"].get("hardware").is_none());
     }
 
     #[test]

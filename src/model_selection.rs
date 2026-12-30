@@ -108,6 +108,12 @@ fn card() -> u64 {
     crate::graphics::for_models(crate::graphics::total())
 }
 
+/// Whether models run from the processor here although there is a graphics
+/// card, which is too small for any of them.
+pub fn card_too_small() -> bool {
+    on_card(card()).is_none() && crate::graphics::has_its_own()
+}
+
 /// The card the engine works on, when there is no doubt: the only one of this
 /// PC that can hold a model.
 #[cfg(windows)]
