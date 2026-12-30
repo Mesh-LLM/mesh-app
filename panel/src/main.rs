@@ -764,8 +764,25 @@ fn usd(n: u64, st: &State) -> String {
 }
 
 /// Move a minute-of-day by `delta` hours, wrapping at midnight.
-fn shift(minute: u16, delta: i32) -> u16 {
-    (i32::from(minute) + delta * 60).rem_euclid(1440) as u16
+/// A price is only asked where there is a wallet to receive it.
+fn price_now(price: bool, wallet: bool) -> &'static str {
+    match (price, wallet) {
+        (true, true) => "Charging",
+        (true, false) => "Free, no wallet yet",
+        (false, _) => "Free",
+    }
+}
+
+/// An hour later or earlier, and past `other`: a window that ends when it
+/// starts is none, and stopping there would look like a dead button.
+fn shift(minute: u16, delta: i32, other: u16) -> u16 {
+    let step = |from: u16| (i32::from(from) + delta * 60).rem_euclid(1440) as u16;
+    let next = step(minute);
+    if next == other {
+        step(next)
+    } else {
+        next
+    }
 }
 
 /// What a screen reader says for one step of the sharing window.
@@ -785,15 +802,12 @@ fn hours_editor(
     let stepper = |which: &'static str, value: u16, cx: &mut Context<Panel>| {
         let step = move |delta: i32| {
             move |p: &mut Panel, _: &ClickEvent, _: &mut Window, cx: &mut Context<Panel>| {
-                let (mut start, mut end) = (h.start, h.end);
-                if which == "start" {
-                    start = shift(start, delta);
+                let (start, end) = if which == "start" {
+                    (shift(h.start, delta, h.end), h.end)
                 } else {
-                    end = shift(end, delta);
-                }
-                if start != end {
-                    p.act(&format!("share:hours={}-{}", fmt(start), fmt(end)), cx);
-                }
+                    (h.start, shift(h.end, delta, h.start))
+                };
+                p.act(&format!("share:hours={}-{}", fmt(start), fmt(end)), cx);
             }
         };
         div()
@@ -1166,15 +1180,6 @@ impl Render for Panel {
                     .text_color(rgb(palette.muted))
                     .child(line),
             )
-            // Up here because the end of the list is out of sight.
-            .children(errors(&st, self.error.as_ref()).into_iter().map(|e| {
-                div()
-                    .w_full()
-                    .pt(px(8.))
-                    .text_center()
-                    .text_color(rgb(warning))
-                    .child(e)
-            }))
             .child(
                 div()
                     .flex()
@@ -1275,7 +1280,13 @@ impl Render for Panel {
                                         .on_click(cx.listener(move |p, _, _, cx| set(p, sug, cx))),
                                 )
                             }),
-                    ),
+                    )
+                    .when(!st.wallet, |d| {
+                        d.child(muted(
+                            palette,
+                            "Free for everyone until this computer has a wallet.",
+                        ))
+                    }),
             };
             c
         });
@@ -1355,10 +1366,8 @@ impl Render for Panel {
         } else {
             "Any time".into()
         };
-        let price_now = match model.and_then(|m| self.app.price_for(m)) {
-            Some(_) => "Charging",
-            None => "Free",
-        };
+        let price = model.and_then(|m| self.app.price_for(m));
+        let price_now = price_now(price.is_some(), st.wallet);
         let item = || div().border_t_1().border_color(rgb(palette.line));
         // First in the list: a mesh works best when its machines run the same Mesh.
         let update_row = st.update.then(|| {
@@ -1446,6 +1455,22 @@ impl Render for Panel {
             window.focus(&panel, cx);
         }
 
+        // It stays in place: an open section scrolls the rest out of sight, and
+        // a click that was refused would seem to do nothing.
+        let errors = errors(&st, self.error.as_ref());
+        let errors = (!errors.is_empty()).then(|| {
+            div()
+                .w_full()
+                .px_5()
+                .py(px(8.))
+                .text_sm()
+                .text_center()
+                .text_color(rgb(warning))
+                .border_b_1()
+                .border_color(rgb(palette.line))
+                .children(errors.into_iter().map(|e| div().w_full().child(e)))
+        });
+
         let content = div()
             .id("panel")
             .track_focus(&panel)
@@ -1475,6 +1500,7 @@ impl Render for Panel {
                         palette.bg
                     })),
             )
+            .children(errors)
             .child(content)
     }
 }
@@ -1528,6 +1554,10 @@ fn main() {
 
     // A read-only visual preview never reads the user's profile or starts an engine.
     let preview = std::env::args().any(|a| a == "--preview");
+    #[cfg(windows)]
+    if !preview && start_the_tray() {
+        return;
+    }
     let root = if preview {
         PathBuf::new()
     } else {
@@ -1619,6 +1649,21 @@ fn main() {
     });
 }
 
+/// The zip shows this program first, before the one that runs Mesh. Alone it
+/// would be a panel where nothing works, so start Mesh, which opens it.
+#[cfg(windows)]
+fn start_the_tray() -> bool {
+    if std::env::args().any(|a| a == panel_ipc::FROM_TRAY)
+        || settings::data_root().is_ok_and(|root| panel_ipc::running_tray(&root).is_some())
+    {
+        return false;
+    }
+    std::env::current_exe().is_ok_and(|exe| {
+        let mesh = std::process::Command::new(exe.with_file_name("mesh-tray.exe")).spawn();
+        mesh.is_ok()
+    })
+}
+
 /// Uses the real Metal renderer without screen-recording permission or a live engine.
 #[cfg(all(feature = "visual-test", target_os = "macos"))]
 fn capture_preview(output: &str) {
@@ -1673,8 +1718,8 @@ fn capture_preview(output: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        arm_at, arrival, errors, fold_name, headline, height, model_choices, px, shows_switch,
-        step_name, still_true, Palette, Panel, State, ARMS, BUSY, LADDER, OPENING,
+        arm_at, arrival, errors, fold_name, headline, height, model_choices, price_now, px, shift,
+        shows_switch, step_name, still_true, Palette, Panel, State, ARMS, BUSY, LADDER, OPENING,
     };
 
     #[test]
@@ -1863,6 +1908,23 @@ mod tests {
             headline(&state),
             ("Not sharing yet", "No model loaded yet".into())
         );
+    }
+
+    #[test]
+    fn an_hour_button_never_stops_at_the_other_end() {
+        let at = |hour: u16| hour * 60;
+        assert_eq!(shift(at(10), 1, at(15)), at(11));
+        assert_eq!(shift(at(14), 1, at(15)), at(16));
+        assert_eq!(shift(at(11), -1, at(10)), at(9));
+        assert_eq!(shift(at(23), 1, at(0)), at(1));
+        assert_eq!(shift(at(1), -1, at(0)), at(23));
+    }
+
+    #[test]
+    fn nothing_is_charged_without_a_wallet() {
+        assert_eq!(price_now(true, true), "Charging");
+        assert_eq!(price_now(true, false), "Free, no wallet yet");
+        assert_eq!(price_now(false, true), "Free");
     }
 
     #[test]

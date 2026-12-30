@@ -106,6 +106,10 @@ pub const FUND: &str = "pay:fund=";
 /// Closes the invoice. It can still be paid until it expires.
 pub const CLOSE_INVOICE: &str = "pay:close";
 
+/// How the tray starts the panel. One that is started by hand has no Mesh to
+/// control yet.
+pub const FROM_TRAY: &str = "--from-tray";
+
 /// What became of a change made while Mesh applies another.
 pub const BUSY: &str = "Not saved, Mesh is restarting. Try again in a moment.";
 
