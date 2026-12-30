@@ -35,7 +35,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # Only main saves: a Windows cache is 5 GB of the 10 GB GitHub keeps, takes
+      # minutes to upload, and one saved by a pull request serves no other.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
       - run: cargo build --locked
       - run: cargo test --locked
