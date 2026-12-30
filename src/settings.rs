@@ -101,9 +101,17 @@ impl Settings {
         file.write_all(&serde_json::to_vec(self).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
         file.as_file().sync_all().map_err(|e| e.to_string())?;
-        file.persist(root.join("launcher.json"))
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        // The engine has already stopped for this change: a backup or an
+        // antivirus that holds the file for a moment must not leave Mesh off.
+        let mut file = Some(file.into_temp_path());
+        crate::app_config::patiently(|| {
+            let held = file.take().expect("back after each refusal");
+            held.persist(root.join("launcher.json")).map_err(|e| {
+                file = Some(e.path);
+                e.error
+            })
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// Select this private mesh, replacing all previously saved invites.
@@ -236,17 +244,26 @@ mod tests {
             ..Default::default()
         };
         settings.save(root.path()).unwrap();
-        let alone = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(root.path().join("launcher.json"))
-            .unwrap();
-        let antivirus = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            drop(alone);
-        });
+        let hold = || {
+            let alone = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(root.path().join("launcher.json"))
+                .unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(alone);
+            })
+        };
+        let antivirus = hold();
         assert!(!Settings::load(root.path()).unwrap().share_compute);
         antivirus.join().unwrap();
+
+        let antivirus = hold();
+        Settings::default().save(root.path()).unwrap();
+        antivirus.join().unwrap();
+        assert!(Settings::load(root.path()).unwrap().share_compute);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
     #[test]
