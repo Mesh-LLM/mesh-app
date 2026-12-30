@@ -2653,6 +2653,8 @@ mod transaction_tests {
         let (engine, _stop, _done) = Engine::fixture();
         let pid = engine.id();
         app.child = Some(engine);
+        // What this PC could share must not decide a test.
+        app.settings.share_compute = false;
         let (answers, rx) = std::sync::mpsc::channel();
         app.rx = rx;
         let shared = status::Snapshot {
@@ -2662,13 +2664,14 @@ mod transaction_tests {
             serving_models: vec!["m".into()],
             ..Default::default()
         };
-        let mut answer = |app: &mut App, snapshot: status::Snapshot| {
+        let answer = |app: &mut App, snapshot: status::Snapshot| {
             answers.send(snapshot).unwrap();
             app.next_poll = Instant::now() + POLL;
             app.tick();
         };
         answer(&mut app, shared.clone());
         let line = app.status_line();
+        assert_ne!(line, NO_ANSWER);
         assert!(app.settled());
 
         for _ in 0..LATE_ANSWERS {
