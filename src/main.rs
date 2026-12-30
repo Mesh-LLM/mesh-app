@@ -1061,7 +1061,9 @@ impl App {
         match next.save(&self.root) {
             Ok(()) => {
                 self.app = next;
-                if model_changed && self.child.is_some() {
+                // Also when the last one failed and waits for its next try: a
+                // smaller model is what gets out of that.
+                if model_changed && (self.child.is_some() || self.restart_at.is_some()) {
                     self.queue_settings(self.settings.clone());
                 }
             }
@@ -2889,6 +2891,20 @@ mod panel_action_tests {
             AppConfig::load(root.path()).price_for(LADDER[2].model),
             None
         );
+    }
+
+    #[test]
+    fn another_model_does_not_wait_for_the_next_try_of_the_one_that_failed() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::new(root.path().into(), settings::Settings::default());
+        app.available_models = vec![LADDER[2].model.into()];
+        // Nothing really starts: an interrupted reset stands in the way.
+        let profile = tempfile::tempdir().unwrap();
+        mesh_tray::private_reset::retire(profile.path(), root.path()).unwrap();
+        app.restarts = 3;
+        app.restart_at = Some(Instant::now() + restart_delay(3));
+        app.change_preference(Action::SetModel(Some(LADDER[2].model.into())));
+        assert_eq!((app.restarts, app.restart_at), (0, None));
     }
 
     /// What the panel is told: the engine's error, then the last action's.
