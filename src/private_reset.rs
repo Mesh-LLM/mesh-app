@@ -14,10 +14,13 @@ const MARKER: &str = "private-reset-pending";
 const OTHER_RUNTIME: &str =
     "Another Mesh runtime is active. Quit it before resetting this shared profile.";
 
-/// Whether this computer has been in somebody else's private Mesh, and may
-/// still come back to it.
-pub fn joined_before(profile: &Path) -> bool {
-    profile.join(MEMBERSHIP).exists()
+/// Whether this computer has been in this private Mesh of somebody else, and may
+/// still come back to it. The engine remembers only the last one.
+pub fn joined_before(profile: &Path, mesh: &str) -> bool {
+    std::fs::read(profile.join(MEMBERSHIP))
+        .ok()
+        .and_then(|saved| serde_json::from_slice::<serde_json::Value>(&saved).ok())
+        .is_some_and(|saved| saved["mesh_id"].as_str() == Some(mesh))
 }
 
 pub fn pending(launcher: &Path) -> bool {
@@ -204,6 +207,16 @@ pub fn finish(launcher: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_mesh_that_was_joined_is_known() {
+        let profile = tempfile::tempdir().unwrap();
+        assert!(!joined_before(profile.path(), "ours"));
+        let saved = r#"{"mesh_id":"ours","policy_hash":"","peer_addrs":[]}"#;
+        std::fs::write(profile.path().join(MEMBERSHIP), saved).unwrap();
+        assert!(joined_before(profile.path(), "ours"));
+        assert!(!joined_before(profile.path(), "theirs"));
+    }
+
     #[test]
     fn retires_only_mesh_state_and_can_resume_after_interruption() {
         let profile = tempfile::tempdir().unwrap();

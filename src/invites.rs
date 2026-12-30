@@ -18,6 +18,18 @@ impl App {
     pub(crate) fn invite(&mut self) {
         let result = (|| {
             let token = self.mint_invite()?;
+            // The engine takes a new identity at each start when it does not
+            // share, and the invite of a Mesh leads to who started it.
+            if self.started_this_mesh()
+                && !self.serves
+                && !native::confirm(
+                    "This computer is not sharing",
+                    "The invite will stop working when Mesh restarts here, or when this computer starts to share. For an invite that works for 24 hours, share first.",
+                    "Invite anyway",
+                )
+            {
+                return Ok(());
+            }
             native::share_text(&token)?;
             Ok::<(), String>(())
         })();
@@ -54,6 +66,20 @@ impl App {
         status::private_invite(self.settings.console_port, pid, &owner)
     }
 
+    fn started_this_mesh(&self) -> bool {
+        matches!(
+            self.settings.connection,
+            Connection::Private { invite: None }
+        )
+    }
+
+    /// The private Mesh that this computer started, while it runs.
+    fn own_mesh(&self) -> Option<String> {
+        (self.started_this_mesh() && self.child.is_some())
+            .then(|| status::mesh_id(self.settings.console_port))
+            .flatten()
+    }
+
     /// Paste an invite and join. Nothing is sent back, so there is no second leg
     /// to remember and nothing for the other person to confirm.
     pub(crate) fn join(&mut self) {
@@ -73,13 +99,20 @@ impl App {
             ) else {
                 return Ok(());
             };
-            let token = pasted.trim();
-            settings::validate_invite(token)?;
+            let token = &settings::read_invite(&pasted)?;
+            let mesh = settings::invited_to(token);
+            // The engine cannot join itself: it would run alone, in no Mesh.
+            if mesh.is_some() && mesh == self.own_mesh() {
+                return Err(
+                    "This is the invite to your own Mesh. Use it on the other computer.".into(),
+                );
+            }
             let profile = settings::mesh_profile()?;
             // A computer that was in this Mesh before comes back with the same
-            // invite, however old. The engine knows which one that is.
-            let known = self.settings.joins().iter().any(|saved| *saved == token)
-                || mesh_tray::private_reset::joined_before(&profile);
+            // invite, however old.
+            let known = self.settings.joins().contains(&token)
+                || mesh
+                    .is_some_and(|mesh| mesh_tray::private_reset::joined_before(&profile, &mesh));
             if !known && settings::expired(token, status::now_ms()) {
                 return Err(
                     "This invite has expired: an invite works for 24 hours. Ask for a new one."

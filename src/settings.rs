@@ -167,12 +167,40 @@ pub fn validate_invite(invite: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The invite in `pasted`. Chat programs break long lines, and people copy the
+/// quotes around it: an invite has neither, so both go. One that lost its end no
+/// longer reads as an invite. The engine would run alone with it, and say so in
+/// its log only.
+pub fn read_invite(pasted: &str) -> Result<String, String> {
+    let invite: String = pasted
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"\"'`“”‘’«»<>\u{200b}\u{feff}".contains(*c))
+        .collect();
+    if validate_invite(&invite).is_err() || content(&invite).is_none() {
+        return Err(
+            "This is not a complete Mesh invite. Copy all of the invite you were sent, and nothing else, then try again."
+                .into(),
+        );
+    }
+    Ok(invite)
+}
+
+/// The Mesh that `invite` leads to.
+pub fn invited_to(invite: &str) -> Option<String> {
+    Some(content(invite)?["mesh_id"].as_str()?.to_owned())
+}
+
+fn content(invite: &str) -> Option<serde_json::Value> {
+    serde_json::from_slice(&base64url(invite)?)
+        .ok()
+        .filter(serde_json::Value::is_object)
+}
+
 /// Whether `invite` says that its time is over. The engine then only uses it on a
 /// computer that joined with it before. Elsewhere it runs alone, and says so in
 /// its log only.
 pub fn expired(invite: &str, now_ms: u64) -> bool {
-    base64url(invite)
-        .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
+    content(invite)
         .and_then(|invite| invite["expires_at_unix_ms"].as_u64())
         .is_some_and(|end| end <= now_ms)
 }
@@ -221,6 +249,36 @@ mod tests {
         assert!(!expired("their-invite", u64::MAX));
         assert!(!expired("e30", u64::MAX));
     }
+
+    #[test]
+    fn an_invite_is_read_through_what_a_chat_does_to_it() {
+        // {"version":1,"expires_at_unix_ms":1798445120839,"mesh_id":"~~~???"}
+        let invite = "eyJ2ZXJzaW9uIjoxLCJleHBpcmVzX2F0X3VuaXhfbXMiOjE3OTg0NDUxMjA4MzksIm1lc2hfaWQiOiJ-fn4_Pz8ifQ";
+        let (start, end) = invite.split_at(40);
+        for pasted in [
+            invite.to_string(),
+            format!("  {invite}\r\n"),
+            format!("{start}\r\n{end}"),
+            format!("“{invite}”"),
+            format!("`{start} {end}`"),
+        ] {
+            assert_eq!(read_invite(&pasted).unwrap(), invite, "{pasted}");
+        }
+        assert_eq!(invited_to(invite).as_deref(), Some("~~~???"));
+        // Cut short, a word that was on the clipboard, or a whole command.
+        for wrong in [
+            start,
+            &invite[..invite.len() - 4],
+            "",
+            "hello",
+            "1234",
+            "e30x",
+        ] {
+            assert!(read_invite(wrong).is_err(), "{wrong}");
+        }
+        assert!(read_invite(&format!("mesh-llm --join {invite}")).is_err());
+    }
+
     #[test]
     fn compute_defaults_on_and_off_survives_join_and_restart() {
         let mut settings: Settings = serde_json::from_str("{}").unwrap();

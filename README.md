@@ -19,7 +19,8 @@ Some features are still experimental or examples
 - **Public** joins the open Mesh. Anyone can find it, and there's nothing to share.
 - **Private** is your own Mesh. Others join with an invite: open **Settings…**, copy an
   invite and send the code; they paste it under **Join with an invite** in their panel.
-  An invite works for 24 hours and gives access to the whole private Mesh.
+  An invite works for 24 hours, as long as the computer that started the Mesh shares.
+  It gives access to the whole private Mesh.
   It can be forwarded and can't be revoked, so share it only with people you trust.
 
 ## Get started
