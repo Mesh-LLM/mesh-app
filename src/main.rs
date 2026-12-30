@@ -385,6 +385,8 @@ enum Hold {
     Memory,
     /// To download this model, and the GB to free first.
     Disk(String, u64),
+    /// To download this model, on a connection that counts what it carries.
+    DataLimit(String),
     /// Another engine on this computer shares as the same node.
     Elsewhere,
     /// The folder the user chose for the models, on a drive that was unplugged.
@@ -405,6 +407,7 @@ impl Hold {
                 let label = mesh_tray::app_config::label(model);
                 format!("Not enough disk space for {label}")
             }
+            Self::DataLimit(_) => "Waiting for an unmetered network".into(),
             Self::Elsewhere => "Another Mesh shares already".into(),
             Self::Folder => "The models folder is gone".into(),
         }
@@ -414,6 +417,14 @@ impl Hold {
         match self {
             Self::Memory => "Close some programs.".into(),
             Self::Disk(_, gb) => format!("Free {gb} GB more."),
+            Self::DataLimit(model) => {
+                let label = mesh_tray::app_config::label(model);
+                format!(
+                    "{label} is not on this PC yet, and Windows says this connection is \
+                     metered. To download on it anyway, turn that off for this network in \
+                     Windows Settings."
+                )
+            }
             Self::Elsewhere => {
                 "It was started outside this app. Stop it to share from here.".into()
             }
@@ -1403,7 +1414,7 @@ impl App {
         // The engine config wins over the panel's choice, so a difference there
         // is not a change to apply: restarting would find it again, forever.
         let current = match &self.hold {
-            Some(Hold::Disk(model, _)) => Some(model.as_str()),
+            Some(Hold::Disk(model, _) | Hold::DataLimit(model)) => Some(model.as_str()),
             _ => self.spawned_model.as_deref(),
         };
         let model_changed = self.spawned_share
@@ -1468,6 +1479,11 @@ impl App {
         }
         Ok(match mesh_tray::model_fetch::missing_space(&model) {
             Some(gb) => (None, Some(Hold::Disk(model, gb))),
+            None if mesh_tray::model_fetch::to_download(&model)
+                && mesh_tray::data_limit::on_this_connection() =>
+            {
+                (None, Some(Hold::DataLimit(model)))
+            }
             None => (Some(model), None),
         })
     }
@@ -1482,7 +1498,7 @@ impl App {
     fn share_once_there_is_room(&mut self, pick: impl FnOnce(&Self) -> Result<Picked, String>) {
         let waits = matches!(
             self.hold,
-            Some(Hold::Memory | Hold::Disk(..) | Hold::Folder)
+            Some(Hold::Memory | Hold::Disk(..) | Hold::DataLimit(_) | Hold::Folder)
         );
         if !self.settled() || !waits || self.next_room > Instant::now() {
             return;
@@ -2759,7 +2775,14 @@ mod transaction_tests {
         app.follow_share_rules(App::pick);
         assert_eq!(app.pending_settings.take().is_some(), counts);
         app.stopping = None;
-        app.hold = Some(Hold::Disk(small.into(), 3));
+        app.hold = Some(Hold::DataLimit(small.into()));
+        app.follow_share_rules(App::pick);
+        assert!(app.pending_settings.is_none());
+        assert_eq!(app.status_line(), "Waiting for an unmetered network");
+        assert!(app
+            .waiting_and_hint()
+            .unwrap()
+            .contains("Qwen3.5 4B is not"));
 
         // Not while this machine waits for an answer from the mesh.
         for active in [1, 0] {
