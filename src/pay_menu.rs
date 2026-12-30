@@ -43,7 +43,8 @@ enum Reply {
     PrivateOff(u32, Result<(), String>),
     Balance(Result<Balance, payments::Error>),
     Policy(Result<PolicyStatus, payments::Error>),
-    Spending((u16, u32), Result<PolicyStatus, payments::Error>),
+    /// For which engine, and whether a change was saved.
+    Spending((u16, u32), bool, Result<PolicyStatus, payments::Error>),
     Pricing(String, Result<BTreeMap<String, Pricing>, payments::Error>),
     Done(Result<serde_json::Value, payments::Error>),
     Invoice(Result<FundingInvoice, payments::Error>),
@@ -101,7 +102,10 @@ pub struct Payments {
     form: PanelForm,
     spending: Option<mesh_tray::panel_ipc::Spending>,
     spending_target: Option<(u16, u32)>,
-    spending_busy: bool,
+    /// A change is being saved.
+    spending_saving: bool,
+    /// The settings are being read again, as they are every few seconds.
+    spending_reading: bool,
     spending_error: Option<String>,
     /// This engine has no payments plugin.
     no_spending: bool,
@@ -137,7 +141,8 @@ impl Payments {
             form: PanelForm::default(),
             spending: None,
             spending_target: None,
-            spending_busy: false,
+            spending_saving: false,
+            spending_reading: false,
             spending_error: None,
             no_spending: false,
             next_spending: Instant::now(),
@@ -180,7 +185,8 @@ impl Payments {
         if self.spending_target != spending_target {
             self.spending_target = spending_target;
             self.spending = None;
-            self.spending_busy = false;
+            self.spending_saving = false;
+            self.spending_reading = false;
             self.spending_error = None;
             self.no_spending = false;
             self.next_spending = now;
@@ -189,8 +195,9 @@ impl Payments {
             self.handle(reply, target);
         }
         if let Some(t) = spending_target {
-            if !self.spending_busy && !self.no_spending && now >= self.next_spending {
-                self.spending_busy = true;
+            let waits = self.spending_saving || self.spending_reading;
+            if !waits && !self.no_spending && now >= self.next_spending {
+                self.spending_reading = true;
                 self.next_spending = now + REFRESH;
                 self.send(t, Job::ReadSpending);
             }
@@ -231,8 +238,10 @@ impl Payments {
         self.spending.clone()
     }
 
+    /// Whether the controls wait for an answer. Not for one that only reads
+    /// again what they show: they would go off under the user's hands.
     pub fn spending_busy(&self) -> bool {
-        self.spending_busy
+        self.spending_saving || (self.spending_reading && self.spending.is_none())
     }
     pub fn spending_error(&self) -> Option<String> {
         self.spending_error.clone()
@@ -243,14 +252,14 @@ impl Payments {
             self.spending_error = Some("Wait for Mesh to connect, then try again.".into());
             return;
         };
-        if self.spending_busy {
+        if self.spending_busy() {
             return;
         }
         // Funding is a separate explicit action. Changing policy never installs
         // or provisions a wallet, and disabling is always available.
         match pay_command(enabled, limit) {
             Ok(command) => {
-                self.spending_busy = true;
+                self.spending_saving = true;
                 self.spending_error = None;
                 self.send(t, Job::SaveSpending(command));
             }
@@ -406,11 +415,19 @@ impl Payments {
 
     fn handle(&mut self, reply: Reply, target: Option<(u16, u32)>) {
         match reply {
-            Reply::Spending(t, result) => {
+            Reply::Spending(t, saved, result) => {
                 if Some(t) != self.spending_target || Some(t) != target {
                     return;
                 }
-                self.spending_busy = false;
+                if saved {
+                    self.spending_saving = false;
+                } else {
+                    self.spending_reading = false;
+                    if self.spending_saving {
+                        // Read before the change that is being saved.
+                        return;
+                    }
+                }
                 self.next_spending = Instant::now() + REFRESH;
                 match result {
                     Ok(p) => {
@@ -803,10 +820,12 @@ pub fn earn_command(model: String, form: &EarnForm) -> Result<Command, payments:
 fn run(target: (u16, u32), client: Client, job: Job) -> Reply {
     match job {
         Job::ReadSpending => {
-            Reply::Spending(target, client.execute(&Command::Policy { value: None }))
+            let read = client.execute(&Command::Policy { value: None });
+            Reply::Spending(target, false, read)
         }
         Job::SaveSpending(command) => Reply::Spending(
             target,
+            true,
             client
                 .execute::<serde_json::Value>(&command)
                 .and_then(|_| client.execute(&Command::Policy { value: None })),
@@ -923,19 +942,47 @@ mod tests {
         let mut p = Payments::new(None);
         let t = (1, 7);
         p.spending_target = Some(t);
-        p.spending_busy = true;
+        p.spending_reading = true;
+        assert!(p.spending_busy(), "nothing to show yet");
         p.handle(
-            Reply::Spending(t, Err(payments::Error::Unavailable)),
+            Reply::Spending(t, false, Err(payments::Error::Unavailable)),
             Some(t),
         );
         assert!(p.no_spending, "no plugin: no further polls");
-        assert!(!p.spending_busy, "the panel would say it is still checking");
-        assert!(p.spending_error.is_none(), "free setup shows no error");
-        p.handle(Reply::Spending(t, Err(payments::Error::Transport)), Some(t));
         assert!(
-            !p.spending_busy && p.spending_error.is_some(),
+            !p.spending_busy(),
+            "the panel would say it is still checking"
+        );
+        assert!(p.spending_error.is_none(), "free setup shows no error");
+        p.handle(
+            Reply::Spending(t, false, Err(payments::Error::Transport)),
+            Some(t),
+        );
+        assert!(
+            !p.spending_busy() && p.spending_error.is_some(),
             "real failures keep retrying"
         );
+    }
+
+    #[test]
+    fn reading_the_limit_again_leaves_the_controls_alone() {
+        // Replies are fed by hand; no tick, so the worker never sends HTTP.
+        let mut p = Payments::new(None);
+        let t = (1, 7);
+        p.spending_target = Some(t);
+        let limit = |msat| Ok(status(Mode::Automatic, Some(msat)));
+        p.spending_reading = true;
+        p.handle(Reply::Spending(t, false, limit(1_000)), Some(t));
+        p.spending_reading = true;
+        assert!(!p.spending_busy(), "the user may be typing");
+
+        // A save that starts now wins over the reading that is under way.
+        p.spending_saving = true;
+        p.handle(Reply::Spending(t, false, limit(1_000)), Some(t));
+        assert!(p.spending_busy());
+        p.handle(Reply::Spending(t, true, limit(2_000)), Some(t));
+        assert!(!p.spending_busy());
+        assert_eq!(p.spending().unwrap().daily_limit_msat, Some(2_000));
     }
 
     #[test]

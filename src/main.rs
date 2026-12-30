@@ -2854,7 +2854,10 @@ fn open_panel() -> bool {
         return true;
     };
     let path = exe.with_file_name("mesh-panel");
-    match std::process::Command::new(&path).spawn() {
+    match std::process::Command::new(&path)
+        .arg(mesh_tray::panel_ipc::FROM_TRAY)
+        .spawn()
+    {
         Ok(child) => *panel = Some(child),
         Err(e) => native::notice(
             "Could not open the Mesh panel",
