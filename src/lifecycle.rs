@@ -123,6 +123,9 @@ fn path_from(exe: &Path, path: Option<std::ffi::OsString>) -> std::ffi::OsString
     std::env::join_paths(folder.into_iter().chain(std::env::split_paths(&path))).unwrap_or(path)
 }
 
+/// The engine reads the path of its node key from here.
+const NODE_KEY: &str = "MESH_LLM_NODE_KEY_PATH";
+
 impl Engine {
     /// A child process cannot leak state into the tray, so a replacement is
     /// always safe to start once the previous child has exited.
@@ -139,6 +142,17 @@ impl Engine {
         // again to another one.
         if let Some(folder) = &spec.settings.models_folder {
             command.env("HF_HUB_CACHE", folder);
+        }
+        // An engine that does not share takes a new identity at each start, unless
+        // it is told which key to use. Without its key, a computer that started a
+        // private Mesh would leave it for a new one at each pause. Two engines
+        // must never use one key at the same time.
+        if !spec.share_compute
+            && matches!(spec.settings.connection, Connection::Private { .. })
+            && std::env::var_os(NODE_KEY).is_none()
+            && !crate::other_engine::shares_our_node(None)
+        {
+            command.env(NODE_KEY, spec.profile.join("key"));
         }
         let mut child = command
             .arg(ENGINE_ARG)
