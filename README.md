@@ -44,8 +44,8 @@ A published build asks GitHub once a day whether a newer one is out, and says so
 `MESH_LLM_NO_UPDATE_CHECK=1` turns that off.
 On a connection that Windows marks as metered, it waits before it downloads a model.
 Models go to `%LOCALAPPDATA%\huggingface\hub`, a folder that other programs use too, or to the one
-you choose under **Advanced**. Removing Mesh keeps them, your settings, and the engine
-files in `%LOCALAPPDATA%\mesh-llm`.
+you choose under **Advanced**. Removing Mesh keeps them and your settings, and removes the engine
+files it downloaded.
 
 ## Development
 
