@@ -1,12 +1,14 @@
-//! Is this Mac under pressure right now? Memory pressure (the same signal
-//! Activity Monitor graphs) and thermal pressure, both read from libSystem
-//! without spawning tools. `None` means calm, or not knowable here.
+//! Is this computer under pressure right now? On a Mac, memory pressure (the
+//! same signal Activity Monitor graphs) and thermal pressure, both read from
+//! libSystem without spawning tools. On Windows, how much memory is left: it
+//! has no reading of heat that works on every PC. `None` means calm, or not
+//! knowable here.
 
 /// Whether pressure can be read here at all.
-pub const SUPPORTED: bool = cfg!(target_os = "macos");
+pub const SUPPORTED: bool = cfg!(any(target_os = "macos", windows));
 
 /// Why the machine looks busy, for the menu's "Paused: …" line. `sharing`:
-/// this Mac is serving now, so heavy heat is likely its own doing.
+/// this computer is serving now, so heavy heat is likely its own doing.
 pub fn now(sharing: bool) -> Option<&'static str> {
     imp::memory().or_else(|| imp::thermal(sharing))
 }
@@ -25,6 +27,16 @@ fn memory_reason(level: i32) -> Option<&'static str> {
 fn thermal_reason(level: u64, sharing: bool) -> Option<&'static str> {
     let limit = if sharing { 3 } else { 2 };
     (level >= limit).then_some("running hot")
+}
+
+/// Little memory left: a 16th of it, between 512 MB and 2 GB. `commit` is what
+/// programs can still ask for, page file included. When that runs out, they
+/// fail even with memory free.
+#[cfg(any(windows, test))]
+fn low_memory(total: u64, free: u64, commit: u64) -> Option<&'static str> {
+    const MB: u64 = 1024 * 1024;
+    let little = (total / 16).clamp(512 * MB, 2048 * MB);
+    (free.min(commit) < little).then_some("low on memory")
 }
 
 #[cfg(target_os = "macos")]
@@ -73,7 +85,32 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod imp {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    pub fn memory() -> Option<&'static str> {
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `status` carries its own size and outlives the call.
+        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+            return None;
+        }
+        super::low_memory(
+            status.ullTotalPhys,
+            status.ullAvailPhys,
+            status.ullAvailPageFile,
+        )
+    }
+
+    pub fn thermal(_sharing: bool) -> Option<&'static str> {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod imp {
     pub fn memory() -> Option<&'static str> {
         None
@@ -106,6 +143,22 @@ mod tests {
     fn own_serving_heat_does_not_pause_sharing() {
         assert_eq!(thermal_reason(2, true), None, "heavy is our own load");
         assert_eq!(thermal_reason(3, true), Some("running hot"));
+    }
+
+    #[test]
+    fn little_memory_follows_the_size_of_the_pc() {
+        const MB: u64 = 1024 * 1024;
+        const GB: u64 = 1024 * MB;
+        let low = |total, free, commit| low_memory(total, free, commit).is_some();
+        // 4 GB of memory: 512 MB, not 256.
+        assert!(low(4 * GB, 500 * MB, 8 * GB));
+        assert!(!low(4 * GB, 600 * MB, 8 * GB));
+        assert!(low(16 * GB, 1000 * MB, 16 * GB));
+        assert!(!low(16 * GB, 1100 * MB, 16 * GB));
+        // 128 GB: 2 GB, not 8.
+        assert!(!low(128 * GB, 3 * GB, 64 * GB));
+        // Memory is free, but programs already asked for all of it.
+        assert!(low(16 * GB, 6 * GB, 300 * MB));
     }
 
     #[test]

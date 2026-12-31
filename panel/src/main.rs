@@ -1047,7 +1047,11 @@ impl Render for Panel {
                 d.child(
                     switch(
                         "yield",
-                        format!("Pause when {} is busy", mesh_tray::THIS_COMPUTER),
+                        if cfg!(windows) {
+                            format!("Pause when {} is low on memory", mesh_tray::THIS_COMPUTER)
+                        } else {
+                            format!("Pause when {} is busy", mesh_tray::THIS_COMPUTER)
+                        },
                         rules.yield_busy,
                     )
                     .on_click(cx.listener(|p, _, _, cx| p.act("share:yield", cx))),
