@@ -247,8 +247,8 @@ system asks for reduced motion. The controls never wait for an animation.
 
 When to share holds the conditions that pause sharing, each shown only where the
 app can read it: the hours window everywhere, the busy-machine pause on macOS,
-and on Windows a running game, battery power, and sharing only when nobody is at
-the computer, whichever account they use. The game and battery pauses start
+and on Windows little memory left, a running game, battery power, and sharing
+only when nobody is at the computer, whichever account they use. The game and battery pauses start
 switched on, because the first thing sharing would otherwise do on a Windows PC
 is slow a game down or empty a laptop. A game is a program with a window from a
 store's folder, one in exclusive full screen, or any other that keeps the

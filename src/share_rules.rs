@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 /// A changed answer must hold this many consecutive checks before it flips
 /// sharing, so a single odd evaluation (e.g. a clock edge) does not.
 pub const STABLE_CHECKS: u32 = 2;
-/// After the Mac was last seen under pressure, stay paused this long. Serving
+/// After this computer was last seen under pressure, stay paused this long. Serving
 /// can itself add load, so a short calm right after stopping is not enough.
 pub const YIELD_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 /// A game that went quiet may be loading, or the next one may be starting.
@@ -20,7 +20,7 @@ pub struct ShareRules {
     /// Share only between `hours` (local time).
     pub hours_on: bool,
     pub hours: Hours,
-    /// Pause while this Mac is under memory or thermal pressure.
+    /// Pause while this computer is short of memory, or a Mac runs hot.
     pub yield_busy: bool,
     /// Pause while a game runs. On from the start where games can be seen:
     /// otherwise the first thing sharing does is slow somebody's game down.
@@ -175,7 +175,7 @@ pub fn parse_hours(text: &str) -> Result<Hours, String> {
 pub struct Readings {
     /// Local minutes since midnight.
     pub minute: Option<u16>,
-    /// Why the Mac is (or recently was) under pressure.
+    /// Why this computer is (or recently was) under pressure.
     pub pressure: Option<&'static str>,
     /// What somebody is (or just was) doing with the graphics card.
     pub playing: Option<String>,
@@ -281,19 +281,27 @@ impl Gate {
 }
 
 /// A reason to pause, look after look.
-#[derive(Default)]
-struct Seen {
+struct Seen<T> {
     /// Seen at the last look too.
     before: bool,
     /// What is remembered, and when it was last seen.
-    last: Option<(String, Instant)>,
+    last: Option<(T, Instant)>,
 }
 
-impl Seen {
+impl<T> Default for Seen<T> {
+    fn default() -> Self {
+        Self {
+            before: false,
+            last: None,
+        }
+    }
+}
+
+impl<T: Clone> Seen<T> {
     /// What is seen now, or was within the last `keep`. A single look is not
     /// remembered: it would count again at the next one, and one short peak
     /// would pass for the [`STABLE_CHECKS`] it takes to pause.
-    fn look(&mut self, seen: Option<String>, now: Instant, keep: Duration) -> Option<String> {
+    fn look(&mut self, seen: Option<T>, now: Instant, keep: Duration) -> Option<T> {
         self.last.take_if(|(_, at)| now.duration_since(*at) >= keep);
         if let Some(why) = seen.as_ref().filter(|_| self.before || self.last.is_some()) {
             self.last = Some((why.clone(), now));
@@ -306,11 +314,10 @@ impl Seen {
 /// Background sampler for the readings that need remembering.
 #[derive(Default)]
 pub struct Sampler {
-    /// Last time this computer was seen under pressure, and why.
-    busy: Option<(&'static str, Instant)>,
+    busy: Seen<&'static str>,
     games: crate::gaming::Watch,
-    game: Seen,
-    /// The last reading let sharing run, so this Mac is likely serving.
+    game: Seen<String>,
+    /// The last reading let sharing run, so this computer is likely serving.
     sharing: bool,
 }
 
@@ -328,23 +335,13 @@ impl Sampler {
         let mut readings = Readings::quick();
         if rules.yield_busy {
             let seen = crate::pressure::now(self.sharing);
-            readings.pressure = self.pressure(seen, now);
+            readings.pressure = self.busy.look(seen, now, YIELD_COOLDOWN);
         }
         if rules.yield_games {
             let seen = self.games.playing();
             readings.playing = self.game.look(seen, now, GAME_COOLDOWN);
         }
         readings
-    }
-
-    /// Pressure now, or within [`YIELD_COOLDOWN`] of the last sighting.
-    fn pressure(&mut self, seen: Option<&'static str>, now: Instant) -> Option<&'static str> {
-        if let Some(why) = seen {
-            self.busy = Some((why, now));
-        }
-        self.busy
-            .filter(|(_, at)| now.duration_since(*at) < YIELD_COOLDOWN)
-            .map(|(why, _)| why)
     }
 
     /// Record whether the last reading let sharing run.
@@ -438,16 +435,18 @@ mod tests {
             format!("Paused: {} is busy (memory pressure)", crate::THIS_COMPUTER)
         );
 
-        let mut sampler = Sampler::default();
+        let mut seen = Seen::default();
+        let mut look = |why, at| seen.look(why, at, YIELD_COOLDOWN);
         let t0 = Instant::now();
-        assert_eq!(sampler.pressure(None, t0), None);
-        assert_eq!(
-            sampler.pressure(Some("running hot"), t0),
-            Some("running hot")
-        );
-        let calm = t0 + YIELD_COOLDOWN - Duration::from_secs(1);
-        assert_eq!(sampler.pressure(None, calm), Some("running hot"));
-        assert_eq!(sampler.pressure(None, t0 + YIELD_COOLDOWN), None);
+        let hot = Some("running hot");
+        assert_eq!(look(hot, t0), hot);
+        let next = t0 + Duration::from_secs(5);
+        assert_eq!(look(None, next), None, "one short peak is not remembered");
+        assert_eq!(look(hot, next), hot);
+        assert_eq!(look(hot, next), hot);
+        let calm = next + YIELD_COOLDOWN - Duration::from_secs(1);
+        assert_eq!(look(None, calm), hot);
+        assert_eq!(look(None, next + YIELD_COOLDOWN), None);
     }
 
     #[test]
